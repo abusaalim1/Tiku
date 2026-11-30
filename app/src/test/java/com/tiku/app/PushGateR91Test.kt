@@ -82,7 +82,10 @@ class PushGateR91Test {
         // The gate's uid must be the uid of the OWNER_EMAIL account
         // (settled identity — see Config). This pins the constant
         // against an accidental edit of either side of the pair.
-        assertEquals("9VV6QZ402uhSOe5JgUVXRmFFLWk2", Config.OWNER_UID)
+        // ROUND 92: the pinned value is the Auth-verified live uid
+        // (R91 pinned a stale, deleted registration's uid, which is
+        // what blocked the owner's own pushes).
+        assertEquals("HuUsGhSYL8abzEgo4iscSrxz1oJ3", Config.OWNER_UID)
         assertEquals("taiwanserverforff123@gmail.com", Config.OWNER_EMAIL)
     }
 }

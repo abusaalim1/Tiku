@@ -38,8 +38,16 @@ object Config {
      * in uids, so the gate compares uids. Signed-in identity remains
      * the EMAIL via [OwnerState] — this constant never identifies
      * the signed-in user, only the one allowed push receiver.
+     *
+     * ROUND 92 — the value R91 shipped here was a STALE uid (an
+     * earlier, long-deleted registration of the owner's), so the
+     * gate matched nobody real and the owner's own pushes were all
+     * blocked — his token registration was healthy the whole time.
+     * This value is verified against Firebase Auth itself (account
+     * lookup by [OWNER_EMAIL]) and against usernames/abu_saalim,
+     * which agree: this is the owner account's live uid.
      */
-    const val OWNER_UID = "9VV6QZ402uhSOe5JgUVXRmFFLWk2"
+    const val OWNER_UID = "HuUsGhSYL8abzEgo4iscSrxz1oJ3"
 
     /**
      * ROUND 79 (WS-5): ATIKA's account — the owner's wife (identity

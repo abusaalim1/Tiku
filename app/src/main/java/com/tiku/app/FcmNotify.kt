@@ -744,6 +744,12 @@ object PushSender {
         val primary = runCatching { postTo(Config.NOTIFY_URL_VERCEL, idToken, body) }
             .getOrDefault(-1)
         if (primary in 200..299) return primary
+        // ROUND 92: a 403 from the primary is its owner-only gate's
+        // DEFINITIVE verdict (receiver_not_owner) — not a failure.
+        // Falling back to the Worker (which carries no gate) would
+        // route around the recipient scope the owner ordered, so a
+        // 403 ends the attempt exactly like a success does.
+        if (primary == 403) return primary
         val fallback = runCatching { postTo(Config.NOTIFY_URL, idToken, body) }
             .getOrDefault(-1)
         return if (fallback != -1) fallback else primary
