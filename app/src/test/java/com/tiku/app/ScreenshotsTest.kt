@@ -6246,4 +6246,56 @@ class ScreenshotsTest {
         }
     }
 
+    // ---------- ROUND 91: owner-only pushes + password-only access ----------
+
+    /** The push-recipient gate's contract, CI-executed here (the
+     *  dedicated PushGateR91Test carries the fuller matrix): pushes
+     *  go to exactly one receiver — the owner — and a parked owed
+     *  entry for anyone else is a DROP, never a delivery. */
+    @Test fun pushGateR91Contract() {
+        org.junit.Assert.assertTrue(PushGate.mayPushTo(Config.OWNER_UID))
+        org.junit.Assert.assertFalse(PushGate.mayPushTo("7f3kQ9xLmZ2hVbN8sPdR4wTyU1"))
+        org.junit.Assert.assertFalse(PushGate.mayPushTo(""))
+        org.junit.Assert.assertEquals(
+            PushGate.OwedAction.SEND, PushGate.owedAction(Config.OWNER_UID),
+        )
+        org.junit.Assert.assertEquals(
+            PushGate.OwedAction.DROP, PushGate.owedAction("7f3kQ9xLmZ2hVbN8sPdR4wTyU1"),
+        )
+    }
+
+    /** WS-2 PROOF: the pre-unlock surface (the facade — what anyone
+     *  holding the phone sees before the password) contains ZERO
+     *  Tik content: none of the seeded partner names, none of the
+     *  seeded message texts, no chat wording at all. The preview
+     *  store IS seeded with those chats in this harness, so their
+     *  absence on the facade is the proof that nothing renders
+     *  before the gate. */
+    @Test fun shot141_preUnlockFacadeNoChatContentR91() {
+        AppState.go(Screen.Facade)
+        frame { FacadeRouter() }
+        composeRule.waitForIdle()
+        val leaks = listOf(
+            "Aaru", // seeded partner nickname
+            "Sent you the new moodboard", // seeded message text
+            "sage tones", // seeded message text
+            "Aaj shaam milte hain", // seeded message text
+            "Messages", // Tik surface wording
+            "Watch together", // Tik feature wording
+        )
+        for (s in leaks) {
+            org.junit.Assert.assertTrue(
+                "pre-unlock facade must not contain '$s'",
+                composeRule.onAllNodesWithText(s, substring = true)
+                    .fetchSemanticsNodes().isEmpty(),
+            )
+        }
+        org.junit.Assert.assertTrue(
+            "facade must carry its own brand wordmark",
+            composeRule.onAllNodesWithText(DramaContent.appName)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        shot("141-pre-unlock-facade.png")
+    }
+
 }

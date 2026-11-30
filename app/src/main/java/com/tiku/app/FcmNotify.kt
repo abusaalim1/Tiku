@@ -490,6 +490,36 @@ object FcmTokenSync {
 }
 
 /**
+ * ROUND 91 — THE PUSH-RECIPIENT GATE (owner order 2026-11-30).
+ * Push notifications go to the OWNER's devices ONLY — no other
+ * account ever receives a push, message or call. The receiver of
+ * every push is a chat member identified by uid, so the gate is a
+ * single pure comparison against [Config.OWNER_UID]; [PushSender]
+ * consults it before ANY POST (both endpoint legs ride behind the
+ * same [PushSender.post], so one gate covers both), and the owed
+ * queue consults it before any retry: a parked entry whose
+ * receiver is not the owner is DROPPED, never delivered. The
+ * serverless function enforces the same rule on its side
+ * (api/notify.js), so even a pre-R91 build cannot push a non-owner.
+ * The owner's own receive path (this file's [TikuFcmService] /
+ * [PushAlerts]) is untouched — only the recipient scope changed.
+ */
+object PushGate {
+
+    /** What the owed drain must do with one parked entry. */
+    enum class OwedAction { SEND, DROP }
+
+    /** True only when [receiverUid] is the owner's uid. */
+    fun mayPushTo(receiverUid: String): Boolean =
+        receiverUid.isNotBlank() && receiverUid == Config.OWNER_UID
+
+    /** A parked owed entry is retried only for the owner; every
+     *  other receiver's entry is dropped at the drain, undelivered. */
+    fun owedAction(receiverUid: String): OwedAction =
+        if (mayPushTo(receiverUid)) OwedAction.SEND else OwedAction.DROP
+}
+
+/**
  * The client trigger: after a message write (or a call placement)
  * succeeds in Firestore, tell the Worker to push the peer. STRICTLY
  * fire-and-forget — a background coroutine, one retry with a short
@@ -518,6 +548,9 @@ object PushSender {
                       ct: String? = null, iv: String? = null) {
         if (Config.PREVIEW_UI_ONLY) return
         if (peerUid.isBlank() || chatId.isBlank() || msgId.isBlank()) return
+        // ROUND 91: pushes go to the owner ONLY — a non-owner
+        // receiver means no POST on either leg and nothing owed.
+        if (!PushGate.mayPushTo(peerUid)) return
         scope.launch {
             val code = send(peerUid, chatId, msgId, type, ct, iv)
             // ROUND 80 (WS-Q2): a MESSAGE push that finished with a
@@ -548,6 +581,9 @@ object PushSender {
     fun notifyCall(chatId: String, peerUid: String, callId: String, video: Boolean) {
         if (Config.PREVIEW_UI_ONLY) return
         if (peerUid.isBlank() || chatId.isBlank() || callId.isBlank()) return
+        // ROUND 91: call pushes are pushes — the owner-only gate
+        // covers them exactly like message pushes.
+        if (!PushGate.mayPushTo(peerUid)) return
         scope.launch { send(peerUid, chatId, callId, if (video) "video_call" else "call", null, null) }
     }
 
@@ -562,6 +598,13 @@ object PushSender {
      *  flight skips the entry. */
     fun retryOwed(entry: OutboxStore.OwedNotify) {
         if (Config.PREVIEW_UI_ONLY) return
+        // ROUND 91: a parked entry for a non-owner receiver (parked
+        // by this build before the gate, or by any older build) is
+        // DROPPED here — removed from the queue, never delivered.
+        if (PushGate.owedAction(entry.peerUid) == PushGate.OwedAction.DROP) {
+            OutboxStore.removeOwed(entry.msgId)
+            return
+        }
         synchronized(owedInFlight) {
             if (!owedInFlight.add(entry.msgId)) return
         }

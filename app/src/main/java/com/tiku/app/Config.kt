@@ -32,6 +32,16 @@ object Config {
     const val OWNER_EMAIL = "taiwanserverforff123@gmail.com"
 
     /**
+     * ROUND 91 — the owner account's Firebase Auth uid, the pair of
+     * [OWNER_EMAIL]. Used ONLY by the push-recipient gate
+     * ([PushGate]): push payloads and chat membership are expressed
+     * in uids, so the gate compares uids. Signed-in identity remains
+     * the EMAIL via [OwnerState] — this constant never identifies
+     * the signed-in user, only the one allowed push receiver.
+     */
+    const val OWNER_UID = "9VV6QZ402uhSOe5JgUVXRmFFLWk2"
+
+    /**
      * ROUND 79 (WS-5): ATIKA's account — the owner's wife (identity
      * settled by the owner 2026-11-24: rejabulkorim008@gmail.com,
      * username slvyy_011). Matched by EMAIL for the AI wife
