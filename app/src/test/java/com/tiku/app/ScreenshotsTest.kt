@@ -6253,11 +6253,11 @@ class ScreenshotsTest {
      *  go to exactly one receiver — the owner — and a parked owed
      *  entry for anyone else is a DROP, never a delivery. */
     @Test fun pushGateR91Contract() {
-        org.junit.Assert.assertTrue(PushGate.mayPushTo(Config.OWNER_UID))
+        org.junit.Assert.assertTrue(PushGate.mayPushTo(com.tiku.app.Config.OWNER_UID))
         org.junit.Assert.assertFalse(PushGate.mayPushTo("7f3kQ9xLmZ2hVbN8sPdR4wTyU1"))
         org.junit.Assert.assertFalse(PushGate.mayPushTo(""))
         org.junit.Assert.assertEquals(
-            PushGate.OwedAction.SEND, PushGate.owedAction(Config.OWNER_UID),
+            PushGate.OwedAction.SEND, PushGate.owedAction(com.tiku.app.Config.OWNER_UID),
         )
         org.junit.Assert.assertEquals(
             PushGate.OwedAction.DROP, PushGate.owedAction("7f3kQ9xLmZ2hVbN8sPdR4wTyU1"),

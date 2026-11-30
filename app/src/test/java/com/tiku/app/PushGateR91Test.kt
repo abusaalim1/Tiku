@@ -6,7 +6,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
+// NOTE: the Robolectric @Config annotation is referenced fully
+// qualified below — importing it would shadow this app's own
+// com.tiku.app.Config (the class under test) in this file.
 
 /**
  * ROUND 91 — THE PUSH-RECIPIENT GATE (owner order 2026-11-30:
@@ -27,7 +29,7 @@ import org.robolectric.annotation.Config
  * pure comparison — no Firebase, no network.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@org.robolectric.annotation.Config(sdk = [34])
 class PushGateR91Test {
 
     private val owner = Config.OWNER_UID
