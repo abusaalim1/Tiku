@@ -290,6 +290,12 @@ private fun singleEmojiGrapheme(text: String): String? {
     }
     return t
 }
+/** Avatar fallback hues: the redesign file's people colours + extraColors. */
+private val RdAvatarHues = listOf(
+    Color(0xFFFF5C8A), Color(0xFF8E7CFF), Color(0xFFFFB347), Color(0xFF4FD1C5),
+    Color(0xFF6AA8FF), Color(0xFFB07A5A), Color(0xFF5A82B0), Color(0xFF4F9A7E),
+)
+
 // ================= the file's animation modifiers (verbatim) =================
 /** ROUND 20 — the per-bubble spring entrance (rdBubbleIn: scale + rise +
  *  fade, replayed every time a row composed) is GONE. It ran on top of

@@ -1736,7 +1736,6 @@ fun TikaBotScreen() {
                             ),
                         )
                     },
-                    onFxClick = { AppState.toast("Effects aren't available in the Tika chat yet") },
                     theme = chatTheme,
                     // ROUND 73 (message-menu parity): edit mode —
                     // the composer's "Editing message" banner rides
