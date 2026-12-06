@@ -230,63 +230,24 @@ private val RdThemes = listOf(
 )
 private val RdBaseEmojis = listOf("❤️", "😂", "😮", "😢", "😡", "👍")
 
-// ================= ROUND 22 — Instagram-style message effects =================
-/** The four send effects, in picker order — the same four Instagram
- *  offers from the effects slot beside its message field (verified
- *  against IG's help/writeups): Gift (wrapped, tap to open), Fire,
- *  Confetti, and Celebration (flying hearts). [kind] is the Firestore
- *  `fx` value (see [MESSAGE_FX_KINDS]); [glyph] renders through
- *  EmojiGlyph like every emoji surface in the app. */
-private data class FxDef(val kind: String, val glyph: String, val name: String, val blurb: String)
+// ================= ROUND 93 — emoji message effects REMOVED =================
+// The whole effects system is gone on the owner's order: the Round-22
+// `fx` send effects (gift / fire / confetti / hearts — picker, bubble
+// dressing, RdFxOverlay playback, played-logs), the Round-24 single-
+// emoji overlay kinds, the Round-25 EmojiFx centre-stage shows and the
+// Round-66/68 EmojiFx2 spec shows. Emojis still send as plain messages;
+// an old fx-carrying message renders as a plain message; reactions are
+// a separate feature and are untouched.
 
-private val RdMessageFx = listOf(
-    FxDef("gift", "🎁", "Gift", "Sent wrapped — tap to open"),
-    FxDef("fire", "🔥", "Fire", "Flames burst over the chat"),
-    FxDef("confetti", "🎉", "Confetti", "Confetti rains over the chat"),
-    FxDef("hearts", "💖", "Celebration", "Hearts float up the chat"),
-)
-
-private fun fxDef(kind: String?): FxDef? = RdMessageFx.firstOrNull { it.kind == kind }
-
-// ================= ROUND 24 — premium effects: dressing, first-display
-// playback, single-emoji effects =================
-/** A bubble's on-screen anchor in root (window-content) pixels, captured
- *  by the row via onGloballyPositioned for hearts / fire messages. The
- *  overlay subtracts its own root position, so the pair stays correct
- *  whatever insets the chat root sits under. */
-private data class FxAnchor(val cxPx: Float, val bottomPx: Float)
-
-/** Durable per-account "already auto-played" id log for effect
- *  animations (ROUND 24 playback rule: an effect plays the FIRST time
- *  its message is rendered for THIS account on this device — at send
- *  for the sender, on first sight for the recipient, even hours
- *  later — and never again on its own; only a bubble tap replays).
- *  ROUND 28: the caller hands in a uid-namespaced prefs file, so each
- *  signed-in account keeps its own log even on a shared phone.
- *  Stored as one comma-joined string so the cap is a true FIFO trim
- *  (newest [CAP] ids kept); message ids are client-chosen doc ids and
- *  never contain a comma. */
-private class FxPlayedLog(private val prefs: android.content.SharedPreferences) {
-    private val ids = LinkedHashSet<String>(
-        prefs.getString(KEY, null)?.split(',')?.filter { it.isNotEmpty() } ?: emptyList(),
-    )
-    @Synchronized fun seen(id: String): Boolean = id in ids
-    @Synchronized fun mark(id: String) {
-        if (!ids.add(id)) return
-        while (ids.size > CAP) { val it = ids.iterator(); it.next(); it.remove() }
-        prefs.edit().putString(KEY, ids.joinToString(",")).apply()
-    }
-    private companion object { const val KEY = "ids"; const val CAP = 400 }
-}
-
-/** ROUND 24: if [text] (trimmed) is EXACTLY ONE emoji grapheme,
- *  returns that grapheme, else null. Strict by construction: the whole
- *  string must parse as one cluster — a base emoji codepoint plus only
- *  combining marks / variation selectors / skin tones, ZWJ-joined
- *  further bases, a regional-indicator PAIR (flag), or a keycap
- *  sequence. Any letter, digit (outside a keycap), punctuation, space
- *  or second emoji makes it null, so a normal sentence containing an
- *  emoji can never qualify. */
+/** ROUND 24 helper, kept: if [text] (trimmed) is EXACTLY ONE emoji
+ *  grapheme, returns that grapheme, else null. Strict by construction:
+ *  the whole string must parse as one cluster — a base emoji codepoint
+ *  plus only combining marks / variation selectors / skin tones,
+ *  ZWJ-joined further bases, a regional-indicator PAIR (flag), or a
+ *  keycap sequence. Any letter, digit (outside a keycap), punctuation,
+ *  space or second emoji makes it null. Its only remaining job is the
+ *  plain lone-emoji large render in RdBubbleRow (a static glyph, not
+ *  an effect). */
 private fun singleEmojiGrapheme(text: String): String? {
     val t = text.trim()
     if (t.isEmpty() || t.length > 24) return null
@@ -329,333 +290,6 @@ private fun singleEmojiGrapheme(text: String): String? {
     }
     return t
 }
-
-/** ROUND 24: the full-screen effect a message earns PURELY from its
- *  text — a lone emoji from a known family (no schema field; every
- *  build derives it identically from the decrypted text). Returns an
- *  RdFxOverlay kind, or null. Fx-carrying, media, tombstone and
- *  undecryptable messages never qualify. */
-private fun singleEmojiOverlayKind(m: TikuMessage): String? {
-    if (m.kind != MsgKind.TEXT || m.fx != null || m.undecryptable || m.deletedForEveryone) return null
-    val g = singleEmojiGrapheme(m.text) ?: return null
-    return when (g.replace("\uFE0F", "")) {
-        // ROUND 25: ❤ and 😘 are NOT here any more — they belong to
-        // the owner's supplied design kinds ([singleEmojiDesignKind]
-        // for ❤; [singleEmojiFx2Kind] for 😘 since ROUND 68/WS16)
-        // and every caller checks those mappings first.
-        // ROUND 66: 🥰, 😍, 🔥 and 🤣 are NOT here any more either —
-        // they belong to the owner's Chat Emoji Effects file
-        // ([singleEmojiFx2Kind]) and every caller checks that mapping
-        // before this one. 😂 alone keeps the Round-24 laugh kind.
-        "💖", "💕", "💗", "💓", "💞" -> "hearts"
-        "🎉", "🎊", "🥳" -> "confetti"
-        "😂" -> "laugh"
-        "✨", "🌟", "⭐" -> "sparkles"
-        else -> null
-    }
-}
-
-/** ROUND 25: the owner's own supplied emoji-effect design
- *  (EmojiFx.kt). A lone ❤ / 🫣 / 👀 / 😚 / 🤭 plays that
- *  design's centre-stage animation via [EmojiFxOverlay] INSTEAD of a
- *  Round-24 particle kind. Returns the design's kind index
- *  (0=heart, 1=kiss, 2=peek, 3=eyes, 4=kissing, 5=giggle), or null.
- *  Same qualification gate as [singleEmojiOverlayKind]: plain TEXT,
- *  no fx field, exactly one strict grapheme. ❤ accepts U+2764 with
- *  or without VS16 (the compare strips it, like the mapping above).
- *  Every caller checks this BEFORE [singleEmojiOverlayKind].
- *  ROUND 68 (WS16): 😘 no longer routes here — it plays the v10
- *  'kiss' spec via [singleEmojiFx2Kind] index 1 (callers check Fx2
- *  first, so kind 1 is unreachable now and is dropped). */
-private fun singleEmojiDesignKind(m: TikuMessage): Int? {
-    if (m.kind != MsgKind.TEXT || m.fx != null || m.undecryptable || m.deletedForEveryone) return null
-    val g = singleEmojiGrapheme(m.text) ?: return null
-    return when (g.replace("\uFE0F", "")) {
-        "❤" -> 0
-        "🫣" -> 2
-        "👀" -> 3
-        "😚" -> 4
-        "🤭" -> 5
-        else -> null
-    }
-}
-
-/** ROUND 66: the owner's "Chat Emoji Effects" file (EmojiFx2.kt) —
- *  a lone emoji covered by that file's spec table plays the file's
- *  own native show via [EmojiFx2Overlay] INSTEAD of any Round-24/25
- *  effect. Returns the demo's SP spec index, or null. Same
- *  qualification gate as [singleEmojiDesignKind] (plain TEXT, no fx
- *  field, not undecryptable/tombstone, exactly one strict grapheme).
- *  Every caller checks this BEFORE [singleEmojiDesignKind] and
- *  [singleEmojiOverlayKind]. ROUND 68 (WS16): the v10 file's specs
- *  are routed here too — 😘 now plays the v10 'kiss' spec (index 1;
- *  the owner ordered every covered emoji changed except 🖕/🍑, and
- *  the 😘 flag to him drew no veto), and the 4 new v10 specs append
- *  at 21–24 (💋 😋 🌚 💦). ❤ accepts U+2764 with or without VS16
- *  (the compare strips it, like the mappings above). */
-private fun singleEmojiFx2Kind(m: TikuMessage): Int? {
-    if (m.kind != MsgKind.TEXT || m.fx != null || m.undecryptable || m.deletedForEveryone) return null
-    val g = singleEmojiGrapheme(m.text) ?: return null
-    return when (g.replace("\uFE0F", "")) {
-        "❤" -> 0
-        "😘" -> 1
-        "😍" -> 2
-        "🥰" -> 3
-        "🫶" -> 4
-        "👄" -> 5
-        "😏" -> 6
-        "😎" -> 7
-        "🍑" -> 8
-        "🔥" -> 9
-        "🫣" -> 10
-        "🤭" -> 11
-        "👀" -> 12
-        "🥺" -> 13
-        "😭" -> 14
-        "💔" -> 15
-        "🤬" -> 16
-        "🖕" -> 17
-        "🤣" -> 18
-        "😴" -> 19
-        "🙄" -> 20
-        "💋" -> 21
-        "😋" -> 22
-        "🌚" -> 23
-        "💦" -> 24
-        else -> null
-    }
-}
-
-/** One deterministic overlay particle. The whole set is built ONCE per
- *  playback from a fixed seed (remembered on the play key) and every
- *  frame is a pure function of the progress value — the animation
- *  allocates nothing per frame beyond the fixed set (~40 particles). */
-private data class FxParticle(
-    val xFrac: Float, val delay: Float, val span: Float,
-    val sizeDp: Float, val swayAmp: Float, val swayFreq: Float,
-    val spin: Float, val variant: Int,
-    /** ROUND 24: vertical field position for the stationary sparkles
-     *  kind (other kinds travel and ignore it). Drawn LAST from the
-     *  LCG so every pre-round-24 field keeps its exact old value. */
-    val yFrac: Float,
-)
-
-private fun fxParticles(kind: String, count: Int): List<FxParticle> {
-    // a tiny deterministic LCG — identical particle fields on every
-    // device and every replay, no shared Random state to mutate.
-    var s = kind.hashCode() * 1103515245 + 12345
-    fun next(): Float {
-        s = s * 1103515245 + 12345
-        return ((s ushr 16) and 0x7FFF) / 32767f
-    }
-    val (minSize, maxSize) = when (kind) {
-        "confetti" -> 6f to 12f
-        "hearts" -> 20f to 38f
-        "kiss" -> 20f to 36f
-        "laugh" -> 26f to 44f
-        "sparkles" -> 15f to 28f
-        else -> 22f to 46f // fire
-    }
-    return List(count) {
-        FxParticle(
-            xFrac = next(),
-            delay = next() * 0.22f,
-            span = 0.62f + next() * 0.30f,
-            sizeDp = minSize + next() * (maxSize - minSize),
-            swayAmp = 6f + next() * 16f,
-            swayFreq = 0.6f + next() * 1.1f,
-            spin = (next() - 0.5f) * 2.4f,
-            variant = (next() * 997f).toInt(),
-            yFrac = next(),
-        )
-    }
-}
-
-/** The one-shot effect overlay (gift has no overlay; its wrap IS the
- *  effect). Kinds: the fx kinds "fire" / "confetti" / "hearts" plus the
- *  ROUND 24 single-emoji kinds "kiss" / "laugh" / "sparkles" ("hearts",
- *  "confetti" and "fire" are shared with the emoji families). [playKey]
- *  identifies one playback: the progress Animatable runs 0→1 over
- *  ~2.6 s exactly once per key, then [onDone] fires (the caller clears
- *  the playback only if the key is still current, so a replay started
- *  mid-flight is never cancelled by its predecessor's finally). The
- *  overlay carries NO pointer input — taps fall through to the chat
- *  beneath it.
- *
- *  ROUND 24 anchoring: for an fx hearts / fire playback the caller
- *  passes the bubble's [anchor]; hearts then rise from the bubble and
- *  flames erupt around it instead of filling the screen. Confetti and
- *  every emoji-kind playback stay screen-wide (anchor null), exactly
- *  like Instagram. */
-@Composable
-private fun RdFxOverlay(kind: String, playKey: String, anchor: FxAnchor? = null, onDone: () -> Unit) {
-    val progress = remember(playKey) { Animatable(0f) }
-    LaunchedEffect(playKey) {
-        progress.snapTo(0f)
-        try {
-            progress.animateTo(1f, tween(2600, easing = LinearEasing))
-        } finally {
-            onDone()
-        }
-    }
-    val particles = remember(playKey, kind) {
-        fxParticles(
-            kind,
-            when (kind) {
-                "confetti" -> 42; "hearts" -> 24; "kiss" -> 24
-                "laugh" -> 18; "sparkles" -> 30; else -> 30
-            },
-        )
-    }
-    val palette = remember {
-        listOf(RdRose, Color(0xFFFFC857), Color.White, Color(0xFFFF8A5C), Color(0xFF8E7CFF), Color(0xFF4FD1C5))
-    }
-    // The overlay's own root position, so an anchor captured in root
-    // pixels converts into this box's local dp space exactly.
-    var selfOrigin by remember { mutableStateOf(Offset.Zero) }
-    val density = LocalDensity.current.density
-    BoxWithConstraints(
-        Modifier.fillMaxSize().onGloballyPositioned { selfOrigin = it.positionInRoot() },
-    ) {
-        val w = maxWidth.value
-        val h = maxHeight.value
-        val p = progress.value
-        val aCx = anchor?.let { (it.cxPx - selfOrigin.x) / density }
-        val aBottom = anchor?.let { (it.bottomPx - selfOrigin.y) / density }
-        if (kind == "fire") {
-            val glowAlpha = (sin(p * 3.14159f).coerceIn(0f, 1f)) * 0.30f
-            if (aCx != null && aBottom != null) {
-                // ROUND 24: anchored — the glow pools around the bubble
-                Box(
-                    Modifier.offset((aCx - 120f).dp, (aBottom - 132f).dp).size(240.dp, 150.dp)
-                        .graphicsLayer { alpha = glowAlpha }
-                        .background(
-                            Brush.radialGradient(
-                                listOf(Color(0xFFFF6A00).copy(0.55f), Color(0xFFFF3D00).copy(0.25f), Color.Transparent),
-                            ),
-                        ),
-                )
-            } else {
-                // a warm glow pooled at the bottom while the flames run
-                Box(
-                    Modifier.fillMaxWidth().height(220.dp).align(Alignment.BottomCenter)
-                        .graphicsLayer { alpha = glowAlpha }
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color(0xFFFF6A00).copy(0.55f), Color(0xFFFF3D00).copy(0.8f)),
-                            ),
-                        ),
-                )
-            }
-        }
-        particles.forEach { pt ->
-            val local = ((p - pt.delay) / pt.span).coerceIn(0f, 1f)
-            if (local <= 0f || local >= 1f) return@forEach
-            val fadeIn = (local / 0.12f).coerceIn(0f, 1f)
-            val sway = sin((local * pt.swayFreq + pt.variant) * 6.28318f) * pt.swayAmp
-            when (kind) {
-                "confetti" -> {
-                    val x = pt.xFrac * w + sway
-                    val y = -30f + local * (h + 60f)
-                    Box(
-                        Modifier.offset(x.dp, y.dp)
-                            .graphicsLayer {
-                                rotationZ = pt.spin * local * 360f
-                                alpha = fadeIn * (1f - ((local - 0.75f) / 0.25f).coerceIn(0f, 1f))
-                            }
-                            .size(pt.sizeDp.dp, (pt.sizeDp * 0.62f).dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(palette[pt.variant % palette.size]),
-                    )
-                }
-                "hearts", "kiss" -> {
-                    // hearts rise from the bubble when anchored (the fx
-                    // playback), else float up the whole chat (emoji
-                    // playback, and every kiss). kiss mixes 💋 in.
-                    val anchored = aCx != null && aBottom != null
-                    val x = if (anchored) (aCx!! - 160f) + pt.xFrac * 320f + sway else pt.xFrac * w + sway
-                    val y = if (anchored) (aBottom!! + 24f) - local * (h * 0.72f) else (h + 30f) - local * (h + 70f)
-                    Box(
-                        Modifier.offset(x.dp, y.dp)
-                            .graphicsLayer {
-                                alpha = fadeIn * (1f - ((local - 0.6f) / 0.4f).coerceIn(0f, 1f))
-                                val sc = 0.7f + 0.4f * local
-                                scaleX = sc; scaleY = sc
-                            },
-                    ) {
-                        EmojiGlyph(
-                            when {
-                                kind == "kiss" && pt.variant % 3 == 0 -> "💋"
-                                pt.variant % 3 == 0 -> "❤️"
-                                else -> "💖"
-                            },
-                            pt.sizeDp.dp,
-                        )
-                    }
-                }
-                "laugh" -> {
-                    // 😂 glyphs pop in oversized, then float up swaying
-                    val x = pt.xFrac * w + sway
-                    val y = (h + 30f) - local * (h * 0.85f + 60f)
-                    val pop = if (local < 0.16f) 0.4f + (local / 0.16f) * 0.75f
-                        else 1.15f - 0.15f * ((local - 0.16f) / 0.84f)
-                    Box(
-                        Modifier.offset(x.dp, y.dp)
-                            .graphicsLayer {
-                                alpha = fadeIn * (1f - ((local - 0.65f) / 0.35f).coerceIn(0f, 1f))
-                                scaleX = pop; scaleY = pop
-                                rotationZ = sin(local * 3.14159f) * pt.spin * 16f
-                            },
-                    ) { EmojiGlyph(if (pt.variant % 4 == 3) "🤣" else "😂", pt.sizeDp.dp) }
-                }
-                "sparkles" -> {
-                    // stationary field: each sparkle twinkles in place
-                    // (alpha + scale pulse on its own phase) under a
-                    // slow fade-in / fade-out envelope
-                    val x = pt.xFrac * w + sway * 0.3f
-                    val y = pt.yFrac * (h - 40f) + 10f
-                    val tw = abs(sin(local * 9.42477f + pt.variant * 1.7f))
-                    val env = (local / 0.15f).coerceIn(0f, 1f) *
-                        (1f - ((local - 0.7f) / 0.3f).coerceIn(0f, 1f))
-                    Box(
-                        Modifier.offset(x.dp, y.dp)
-                            .graphicsLayer {
-                                alpha = env * (0.30f + 0.70f * tw)
-                                val sc = 0.7f + 0.5f * tw
-                                scaleX = sc; scaleY = sc
-                            },
-                    ) {
-                        EmojiGlyph(
-                            when (pt.variant % 3) { 0 -> "✨"; 1 -> "🌟"; else -> "⭐" },
-                            pt.sizeDp.dp,
-                        )
-                    }
-                }
-                else -> { // fire — flames erupt around the bubble when
-                    // anchored, else rise through the lower chat
-                    val anchored = aCx != null && aBottom != null
-                    val x = if (anchored) (aCx!! - 170f) + pt.xFrac * 340f + sway * 0.5f else pt.xFrac * w + sway * 0.5f
-                    val y = if (anchored) (aBottom!! - pt.sizeDp) - local * (h * 0.38f) else (h - pt.sizeDp) - local * (h * 0.72f)
-                    val flicker = 0.85f + 0.30f * sin(local * 40f + pt.variant * 2.1f)
-                    Box(
-                        Modifier.offset(x.dp, y.dp)
-                            .graphicsLayer {
-                                alpha = (fadeIn * (1f - ((local - 0.55f) / 0.45f).coerceIn(0f, 1f))).coerceIn(0f, 1f)
-                                scaleX = flicker; scaleY = flicker
-                            },
-                    ) { EmojiGlyph("🔥", pt.sizeDp.dp) }
-                }
-            }
-        }
-    }
-}
-
-/** Avatar fallback hues: the redesign file's people colours + extraColors. */
-private val RdAvatarHues = listOf(
-    Color(0xFFFF5C8A), Color(0xFF8E7CFF), Color(0xFFFFB347), Color(0xFF4FD1C5),
-    Color(0xFF6AA8FF), Color(0xFFB07A5A), Color(0xFF5A82B0), Color(0xFF4F9A7E),
-)
-
 // ================= the file's animation modifiers (verbatim) =================
 /** ROUND 20 — the per-bubble spring entrance (rdBubbleIn: scale + rise +
  *  fade, replayed every time a row composed) is GONE. It ran on top of
@@ -739,9 +373,7 @@ private fun RdAv(person: Person, size: Int) {
  *  their "Note: …" snapshot in the same field). */
 fun replyQuoteLabel(m: TikuMessage): String = if (m.undecryptable) "This message can't be opened on this phone"
     else if (m.deletedForEveryone) "This message was deleted"
-    // ROUND 22: quoting a gift message snapshots the gift label, never
-    // the sealed text — the quote rides encrypted like every snapshot.
-    else if (m.fx == "gift") "🎁 Gift" else when (m.kind) {
+    else when (m.kind) {
     MsgKind.IMAGE -> "Photo"
     MsgKind.VOICE -> "Voice message"
     MsgKind.VIDEO -> "Video"
@@ -1665,277 +1297,6 @@ private fun Modifier.rdDrawLeftBar(): Modifier = this.drawBehind {
     drawRect(Color.White.copy(0.55f), topLeft = Offset.Zero, size = androidx.compose.ui.geometry.Size(3.dp.toPx(), size.height))
 }
 
-/** ROUND 24 — the sealed gift as Instagram's actual wrap: the bubble
- *  IS a pink gift — rose→pink gradient pill, a white ribbon band down
- *  the middle crossed by a horizontal band, and a 🎀 bow riding the
- *  top edge. NO text of the message is composed anywhere in it (the
- *  seal is structural, not a caption over hidden text). [unwrap] is
- *  the 0→1 tap-out animation: bands + bow fade (the bow also swells)
- *  before the caller flips the gift open and the real bubble pops in.
- *  The bow is a child of the UN-clipped root box so it can overlap the
- *  pill's edge — the bubble call site passes withBow = false and draws
- *  its bow in the row's dressing layer instead, because the bubble
- *  column clips its own content. Shared by the bubble, the long-press
- *  menu preview and (mini) the picker tray. */
-@Composable
-private fun RdGiftWrapPill(unwrap: Float = 0f, withBow: Boolean = true, mini: Boolean = false) {
-    val band = if (mini) 9.dp else 13.dp
-    Box {
-        Box(
-            Modifier.width(if (mini) 96.dp else 124.dp).height(if (mini) 40.dp else 56.dp)
-                .clip(RoundedCornerShape(if (mini) 14.dp else 20.dp))
-                .background(Brush.linearGradient(listOf(Color(0xFFFF7EB0), Color(0xFFF43F8E)))),
-        ) {
-            Box(
-                Modifier.width(band).fillMaxHeight().align(Alignment.Center)
-                    .graphicsLayer { alpha = 1f - unwrap }
-                    .background(Color.White.copy(0.92f)),
-            )
-            Box(
-                Modifier.height(band).fillMaxWidth().align(Alignment.Center)
-                    .graphicsLayer { alpha = 1f - unwrap }
-                    .background(Color.White.copy(0.92f)),
-            )
-        }
-        if (withBow) {
-            Box(
-                Modifier.align(Alignment.TopCenter).offset(y = if (mini) (-8).dp else (-11).dp)
-                    .graphicsLayer {
-                        alpha = 1f - unwrap
-                        val s = 1f + 0.45f * unwrap
-                        scaleX = s; scaleY = s
-                    },
-            ) { EmojiGlyph("🎀", if (mini) 18.dp else 24.dp) }
-        }
-    }
-}
-
-// ================= ROUND 24 — persistent bubble dressing =================
-// Instagram's effects are not a passing overlay: the sent bubble WEARS
-// the effect, on both phones, forever. These composables are children
-// of the bubble's wrap Box (see RdBubbleRow) — glyphs pinned over the
-// bubble's corners/edges, drawn outside the bubble column so its clip
-// can't cut them, and laid out so they never change the bubble's own
-// size or position (overflow only, via align + offset).
-
-/** fx="hearts": small pink hearts pinned around the corners. */
-@Composable
-private fun BoxScope.RdFxHeartsDressing() {
-    Box(
-        Modifier.align(Alignment.TopStart).offset(x = (-6).dp, y = (-9).dp)
-            .graphicsLayer { rotationZ = -14f },
-    ) { EmojiGlyph("💗", 17.dp) }
-    Box(
-        Modifier.align(Alignment.TopEnd).offset(x = 5.dp, y = (-10).dp)
-            .graphicsLayer { rotationZ = 12f },
-    ) { EmojiGlyph("🩷", 15.dp) }
-    Box(
-        Modifier.align(Alignment.BottomEnd).offset(x = 6.dp, y = 7.dp)
-            .graphicsLayer { rotationZ = -8f },
-    ) { EmojiGlyph("💖", 14.dp) }
-    Box(
-        Modifier.align(Alignment.BottomStart).offset(x = (-4).dp, y = 6.dp)
-            .graphicsLayer { rotationZ = 10f; alpha = 0.9f },
-    ) { EmojiGlyph("🩷", 12.dp) }
-}
-
-/** ROUND 34 — the OPENED gift's wrap. Instagram keeps the message
- *  INSIDE the gift after unwrapping, so the revealed bubble keeps the
- *  wrap's identity permanently: the sealed pill's rose→pink gradient
- *  as a full text-bearing bubble background, its ribbon cross softened
- *  to a whisper behind the text, drawn at the dressing box's exact
- *  bounds (matchParentSize) behind the bubble column — which stays
- *  transparent for opened gifts, exactly like the sealed state. The
- *  🎀 rides the caller's un-clipped dressing layer (see the row), the
- *  same trick as the sealed bow.
- *
- *  ROUND 39 — the wrap reads as ONE box, not layers (the owner's
- *  order: "border ko link kardo" — the frame must connect). A single
- *  geometry governs everything: [shape] is the very RoundedCornerShape
- *  instance the bubble column clips itself with (the row passes it
- *  in), and inside it, in draw order: the gradient; the ribbon bands
- *  spanning the FULL box edge-to-edge (fillMaxHeight / fillMaxWidth,
- *  so each band's ends reach the frame on both sides); and finally a
- *  CONTINUOUS soft-white border stroke on that same shape, drawn
- *  LAST as an overlay so the frame line is unbroken and the bands
- *  visibly run INTO it — linked, no floating segments, no gaps. The
- *  caller's 🎀 sits at top-centre, exactly where the vertical band
- *  meets the top border — the classic knot point. */
-@Composable
-private fun BoxScope.RdOpenedGiftWrap(shape: RoundedCornerShape) {
-    Box(
-        Modifier.matchParentSize().clip(shape)
-            .background(Brush.linearGradient(listOf(Color(0xFFFF7EB0), Color(0xFFF43F8E)))),
-    ) {
-        Box(
-            Modifier.width(11.dp).fillMaxHeight().align(Alignment.Center)
-                .background(Color.White.copy(0.30f)),
-        )
-        Box(
-            Modifier.height(11.dp).fillMaxWidth().align(Alignment.Center)
-                .background(Color.White.copy(0.30f)),
-        )
-        // The frame: one continuous stroke on the box's own shape,
-        // over the band ends so ribbon and border read as one box.
-        Box(Modifier.matchParentSize().border(1.75.dp, Color.White.copy(0.55f), shape))
-    }
-}
-
-/** fx="fire", behind the bubble: a warm radial glow hugging it,
- *  breathing on a slow reverse loop. */
-@Composable
-private fun BoxScope.RdFxFireGlow() {
-    val tr = rememberInfiniteTransition(label = "fxFireGlow")
-    val a by tr.animateFloat(
-        initialValue = 0.72f, targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(840, easing = LinearEasing), RepeatMode.Reverse),
-        label = "fxFireGlowA",
-    )
-    Box(
-        Modifier.matchParentSize()
-            .graphicsLayer { scaleX = 1.28f; scaleY = 1.38f; alpha = a }
-            .background(
-                Brush.radialGradient(
-                    listOf(Color(0xFFFF7A00).copy(0.42f), Color(0xFFFF3D00).copy(0.16f), Color.Transparent),
-                ),
-            ),
-    )
-}
-
-/** fx="fire", in front: small flames licking the top edge and bottom
- *  corners, flickering on two cheap infinite loops. The bubble's own
- *  colours are untouched — the fire dresses it, never recolours it. */
-@Composable
-private fun BoxScope.RdFxFireFlames() {
-    val tr = rememberInfiniteTransition(label = "fxFireFlames")
-    val f1 by tr.animateFloat(
-        initialValue = 0.92f, targetValue = 1.09f,
-        animationSpec = infiniteRepeatable(tween(620, easing = LinearEasing), RepeatMode.Reverse),
-        label = "fxFireF1",
-    )
-    val f2 by tr.animateFloat(
-        initialValue = 1.07f, targetValue = 0.93f,
-        animationSpec = infiniteRepeatable(tween(930, easing = LinearEasing), RepeatMode.Reverse),
-        label = "fxFireF2",
-    )
-    Box(
-        Modifier.align(Alignment.TopStart).offset(x = 16.dp, y = (-11).dp)
-            .graphicsLayer { scaleX = f1; scaleY = f1 },
-    ) { EmojiGlyph("🔥", 16.dp) }
-    Box(
-        Modifier.align(Alignment.TopCenter).offset(y = (-13).dp)
-            .graphicsLayer { scaleX = f2; scaleY = f2 },
-    ) { EmojiGlyph("🔥", 19.dp) }
-    Box(
-        Modifier.align(Alignment.TopEnd).offset(x = (-14).dp, y = (-11).dp)
-            .graphicsLayer { scaleX = f1; scaleY = f1 },
-    ) { EmojiGlyph("🔥", 15.dp) }
-    Box(
-        Modifier.align(Alignment.BottomStart).offset(x = (-3).dp, y = 6.dp)
-            .graphicsLayer { scaleX = f2; scaleY = f2 },
-    ) { EmojiGlyph("🔥", 13.dp) }
-    Box(
-        Modifier.align(Alignment.BottomEnd).offset(x = 3.dp, y = 6.dp)
-            .graphicsLayer { scaleX = f1; scaleY = f1 },
-    ) { EmojiGlyph("🔥", 13.dp) }
-}
-
-/** fx="confetti": a deterministic sprinkle of dots + short dashes
- *  riding the bubble's rim (seeded by the message id — identical on
- *  every device, every frame, no per-frame allocation beyond the
- *  fixed dozen) plus one 🎉 at the top-right corner. Drawn just
- *  inside the rim: a Canvas cannot paint past its own bounds, and
- *  enlarging it would move layout — the glyph supplies the overflow. */
-@Composable
-private fun BoxScope.RdFxConfettiDressing(seed: Int) {
-    val palette = remember {
-        listOf(RdRose, Color(0xFFFFC857), Color.White, Color(0xFFFF8A5C), Color(0xFF8E7CFF), Color(0xFF4FD1C5))
-    }
-    Canvas(Modifier.matchParentSize()) {
-        var s = seed * 1103515245 + 12345
-        fun next(): Float {
-            s = s * 1103515245 + 12345
-            return ((s ushr 16) and 0x7FFF) / 32767f
-        }
-        val inset = 3.dp.toPx()
-        repeat(12) { k ->
-            val frac = next()
-            val col = palette[k % palette.size]
-            val pt = when (k % 4) {
-                0 -> Offset(frac * size.width, inset)
-                1 -> Offset(size.width - inset, frac * size.height)
-                2 -> Offset(frac * size.width, size.height - inset)
-                else -> Offset(inset, frac * size.height)
-            }
-            if (k % 3 == 2) {
-                val ang = next() * 3.14159f
-                val len = 5.dp.toPx()
-                drawLine(
-                    col, pt,
-                    Offset(pt.x + len * kotlin.math.cos(ang), pt.y + len * kotlin.math.sin(ang)),
-                    strokeWidth = 1.8.dp.toPx(),
-                )
-            } else {
-                drawCircle(col, (1.5f + next() * 1.4f).dp.toPx(), pt)
-            }
-        }
-    }
-    Box(
-        Modifier.align(Alignment.TopEnd).offset(x = 5.dp, y = (-9).dp)
-            .graphicsLayer { rotationZ = 14f },
-    ) { EmojiGlyph("🎉", 15.dp) }
-}
-
-/** ROUND 24 — the picker tray's live preview: the CURRENT typed text
- *  rendered as a mini dressed bubble for this effect, like Instagram's
- *  tray (your own words inside each effect before you pick). Gift
- *  previews as the sealed mini wrap — text hidden, as the real bubble
- *  will be. Static small-scale variants of the dressing on purpose:
- *  the tray needs a thumbnail, not the full animated dressing. */
-@Composable
-private fun RdFxMiniPreview(kind: String, text: String, acc: Pair<Color, Color>) {
-    when (kind) {
-        "gift" -> RdGiftWrapPill(mini = true)
-        else -> Box {
-            Box(
-                Modifier.widthIn(max = 120.dp).clip(RoundedCornerShape(13.dp))
-                    .background(Brush.linearGradient(listOf(acc.first, acc.second)))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-            ) {
-                Text(
-                    text, color = Color.White, fontSize = 11.5.sp, maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, fontFamily = rememberChatFontFamily(),)
-            }
-            when (kind) {
-                "hearts" -> {
-                    Box(
-                        Modifier.align(Alignment.TopStart).offset(x = (-4).dp, y = (-6).dp)
-                            .graphicsLayer { rotationZ = -14f },
-                    ) { EmojiGlyph("💗", 11.dp) }
-                    Box(
-                        Modifier.align(Alignment.BottomEnd).offset(x = 4.dp, y = 5.dp)
-                            .graphicsLayer { rotationZ = 10f },
-                    ) { EmojiGlyph("🩷", 10.dp) }
-                }
-                "fire" -> {
-                    Box(
-                        Modifier.align(Alignment.TopCenter).offset(y = (-7).dp),
-                    ) { EmojiGlyph("🔥", 11.dp) }
-                    Box(
-                        Modifier.align(Alignment.BottomStart).offset(x = (-3).dp, y = 4.dp),
-                    ) { EmojiGlyph("🔥", 9.dp) }
-                }
-                "confetti" -> {
-                    Box(
-                        Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-6).dp)
-                            .graphicsLayer { rotationZ = 14f },
-                    ) { EmojiGlyph("🎉", 11.dp) }
-                }
-            }
-        }
-    }
-}
-
 /** Instagram-style per the file: my messages on the right (theme
  *  gradient), theirs on the left (CardC + 28dp avatar). Gestures are the
  *  file's own: horizontal drag springs back and arms reply past 70px,
@@ -1954,15 +1315,6 @@ private fun RdBubbleRow(
     onMenu: () -> Unit,
     onMediaTap: () -> Unit,
     onRetry: () -> Unit,
-    /** ROUND 22: for a gift message, whether THIS device has opened it;
-     *  taps on any effect message route to [onFxTap] (gift → unwrap,
-     *  fire / confetti / hearts → replay the overlay). */
-    fxOpened: Boolean = false,
-    onFxTap: (TikuMessage) -> Unit = {},
-    /** ROUND 24: the bubble's on-screen anchor (root px), reported on
-     *  layout for hearts / fire messages only — the caller keeps it so
-     *  the message's overlay playback can erupt AROUND this bubble. */
-    onBubblePositioned: (FxAnchor) -> Unit = {},
     /** ROUND 22 (insta port): true only while this row is a FRESH tail
      *  arrival inside its pop window (the caller tracks first-seen
      *  ids — history and loadOlder rows always pass false). Drives the
@@ -1970,9 +1322,8 @@ private fun RdBubbleRow(
      *  never disturb layout or the follow glide. */
     animateIn: Boolean = false,
     /** ROUND 26: the shared chat theme, or null = Default. When set,
-     *  the bubble BASE colour + its text colour come from the theme —
-     *  the fx dressing overlays are untouched, and media bubbles / the
-     *  sealed gift wrap keep their own rendering. */
+     *  the bubble BASE colour + its text colour come from the theme;
+     *  media bubbles keep their own rendering. */
     theme: ChatTheme? = null,
     /** ROUND 79 (WS-2): the message this reply quotes, resolved by
      *  the caller from [TikuMessage.replyToId] — its photo (or video
@@ -1992,43 +1343,13 @@ private fun RdBubbleRow(
     val scope = rememberCoroutineScope()
     // ROUND 26: this bubble's text colour under the theme (on Default
     // it is Color.White — the exact pre-round constant).
-    // ROUND 34: an OPENED gift keeps its wrap (see RdOpenedGiftWrap) —
-    // its text is white on the wrap pink, whatever the theme says.
     val bubbleText = when {
-        m.fx == "gift" && fxOpened -> Color.White
         theme == null -> Color.White
         m.me -> theme.ownText
         else -> theme.peerText
     }
     val off = remember { Animatable(0f) }
     val heart = remember { Animatable(0f) }
-    // ROUND 22: the gift reveal pop — when this row's gift flips to
-    // opened AFTER its wrap actually rendered on this screen, the
-    // revealed bubble springs 0.82 → 1 once. Rows composed already-open
-    // (history, another device... same device after restart) never
-    // animate: giftSeenWrapped only flips while the sealed wrap is up.
-    val giftPop = remember(m.id) { Animatable(1f) }
-    var giftSeenWrapped by remember(m.id) { mutableStateOf(false) }
-    LaunchedEffect(fxOpened) {
-        if (m.fx == "gift" && !fxOpened) giftSeenWrapped = true
-        if (fxOpened && m.fx == "gift" && giftSeenWrapped) {
-            giftPop.snapTo(0.82f)
-            giftPop.animateTo(1f, spring(0.5f, 380f))
-        }
-    }
-    // ROUND 24: the sealed-gift unwrap — a tap first runs this 0→1
-    // (~260 ms: ribbon bands fade, the bow swells and fades), THEN the
-    // caller flips the gift open and the giftPop spring above brings
-    // the real bubble in. fxOpened is read through a state holder
-    // because the tap gesture lambda below is keyed on (id, reactions)
-    // and would otherwise capture a stale value.
-    val sealedGift = m.fx == "gift" && !fxOpened
-    // ROUND 34: the opened gift — no longer a plain bubble (the owner's
-    // order): it keeps the wrap identity via RdOpenedGiftWrap behind a
-    // transparent bubble column, exactly like the sealed state does.
-    val openedGift = m.fx == "gift" && fxOpened
-    val unwrapP = remember(m.id) { Animatable(0f) }
-    val fxOpenedState = rememberUpdatedState(fxOpened)
     // ROUND 24: a lone-emoji message renders its glyph large, IG-style.
     val loneEmoji = remember(m.text) {
         if (m.kind == MsgKind.TEXT) singleEmojiGrapheme(m.text) else null
@@ -2094,26 +1415,20 @@ private fun RdBubbleRow(
                 Column(
                     Modifier.offset { IntOffset(off.value.roundToInt(), 0) }
                         .graphicsLayer {
-                            // ROUND 22: two draw-only pops share this
-                            // layer — the insta-port entrance pop
+                            // ROUND 22: the insta-port entrance pop
                             // (reference MessageBubble: alpha 0→1,
                             // scale 0.6→1, translationY +40dp→0,
                             // transformOrigin at the sender's bottom
-                            // corner) and the gift reveal pop
-                            // (identity for every non-gift row, and
-                            // for gifts at rest — giftPop sits at 1f,
-                            // and enterPop sits at 1f for every
-                            // non-fresh row, so at rest this layer is
-                            // an exact identity). Pure graphicsLayer
-                            // transforms never change the row's layout
-                            // size or position, so the follow glide's
-                            // measured deltas stay exact and the two
-                            // animations simply run in parallel.
+                            // corner) — a pure graphicsLayer transform,
+                            // so it never changes the row's layout size
+                            // or position and the follow glide's
+                            // measured deltas stay exact. enterPop sits
+                            // at 1f for every non-fresh row, so at rest
+                            // this layer is an exact identity.
                             val ep = enterPop.value
-                            val gs = if (m.fx == "gift") giftPop.value else 1f
-                            val s = (0.6f + 0.4f * ep) * gs
+                            val s = 0.6f + 0.4f * ep
                             scaleX = s; scaleY = s
-                            alpha = (ep * gs).coerceIn(0f, 1f)
+                            alpha = ep.coerceIn(0f, 1f)
                             translationY = (1f - ep) * 40.dp.toPx()
                             transformOrigin = TransformOrigin(if (m.me) 1f else 0f, 1f)
                         }
@@ -2148,32 +1463,11 @@ private fun RdBubbleRow(
                                 },
                                 onLongPress = { onMenu() },
                                 onTap = {
-                                    // ROUND 22 + 24: an effect message's
-                                    // tap belongs to the effect. A SEALED
-                                    // gift first plays its unwrap (bands
-                                    // fade, bow swells — see unwrapP) and
-                                    // only then routes to the caller,
-                                    // which flips it open into the pop.
-                                    // Any other fx, and any lone-emoji
-                                    // message with a text-derived effect,
-                                    // replays its animation. Effect
-                                    // messages are TEXT-only, so the
-                                    // media routing below is unreachable
-                                    // for them.
-                                    if (m.fx == "gift" && !fxOpenedState.value) {
-                                        if (unwrapP.value == 0f) {
-                                            scope.launch {
-                                                unwrapP.animateTo(1f, tween(260, easing = LinearEasing))
-                                                onFxTap(m)
-                                            }
-                                        }
-                                    }
-                                    else if (m.fx != null || singleEmojiOverlayKind(m) != null || singleEmojiDesignKind(m) != null || singleEmojiFx2Kind(m) != null) onFxTap(m)
                                     // image opens its viewer once decoded;
                                     // a video tap either opens its player
                                     // (loaded) or starts the tap-to-load —
                                     // the caller decides by localPath.
-                                    else if (m.kind == MsgKind.IMAGE && m.photo != null) onMediaTap()
+                                    if (m.kind == MsgKind.IMAGE && m.photo != null) onMediaTap()
                                     else if (m.kind == MsgKind.VIDEO) onMediaTap()
                                 },
                             )
@@ -2182,35 +1476,13 @@ private fun RdBubbleRow(
                 ) {
                     // ROUND 39: ONE corner geometry for the whole bubble —
                     // this single shape instance clips the bubble column
-                    // below AND frames the opened gift's wrap, so the
-                    // gift's border can never drift from the bubble it
-                    // wraps (the value is the pre-round 22.dp constant).
+                    // below (the value is the pre-round 22.dp constant).
                     val bubbleShape = RoundedCornerShape(22.dp)
-                    // ROUND 24: the bubble's dressing wrap. The fire glow
-                    // sits BEHIND the bubble, the dressing glyphs/canvas sit
-                    // IN FRONT — all children of this box, whose bounds are
-                    // exactly the bubble's (dressing overflows via align +
-                    // offset, never via layout). hearts / fire rows also
-                    // report the box's root position as the overlay anchor.
-                    Box(
-                        Modifier.then(
-                            if (m.fx == "hearts" || m.fx == "fire") Modifier.onGloballyPositioned { c ->
-                                val pos = c.positionInRoot()
-                                onBubblePositioned(FxAnchor(pos.x + c.size.width / 2f, pos.y + c.size.height))
-                            } else Modifier,
-                        ),
-                    ) {
-                        if (m.fx == "fire") RdFxFireGlow()
-                        // ROUND 34: the opened gift's wrap, behind the
-                        // (transparent) bubble column — the message sits
-                        // INSIDE the gift, permanently, both sides.
-                        // ROUND 39: it takes the bubble's own shape so
-                        // its border IS the bubble's outline.
-                        if (openedGift) RdOpenedGiftWrap(bubbleShape)
+                    Box {
                         Column(
                             Modifier.widthIn(max = 280.dp).clip(bubbleShape)
-                                .background(if (media) SolidColor(RdCard) else if (sealedGift || openedGift) SolidColor(Color.Transparent) else if (theme != null) SolidColor(if (m.me) theme.ownBubble else theme.peerBubble) else if (m.me) Brush.linearGradient(listOf(acc.first, acc.second)) else SolidColor(RdCard))
-                                .then(if (media || sealedGift) Modifier else Modifier.padding(horizontal = 16.dp, vertical = 11.dp)),
+                                .background(if (media) SolidColor(RdCard) else if (theme != null) SolidColor(if (m.me) theme.ownBubble else theme.peerBubble) else if (m.me) Brush.linearGradient(listOf(acc.first, acc.second)) else SolidColor(RdCard))
+                                .then(if (media) Modifier else Modifier.padding(horizontal = 16.dp, vertical = 11.dp)),
                         ) {
                             when (m.kind) {
                                 // ROUND 31: an incoming view-once message
@@ -2221,31 +1493,6 @@ private fun RdBubbleRow(
                                 MsgKind.VIDEO -> if (voIncoming) RdVoBubble(m, voRemaining, voExpired, voBypass) else RdVideoBubble(m)
                                 MsgKind.VOICE, MsgKind.AUDIO -> RdVoiceBubble(m, playing, onPlayToggle, tint = bubbleText, timeText = bubbleTimeText(m))
                                 else -> {
-                                    if (sealedGift) {
-                                        // ROUND 24: the sealed gift — the
-                                        // bubble IS the wrap (the pink pill
-                                        // replaces the themed bubble; see the
-                                        // transparent background / no padding
-                                        // above) and the text is NOT composed
-                                        // at all in this branch, so nothing
-                                        // on screen (or in an accessibility
-                                        // read of the bubble) can leak it.
-                                        // The bow rides the dressing layer
-                                        // below: this column clips content.
-                                        RdGiftWrapPill(unwrapP.value, withBow = false)
-                                    } else {
-                                        // ROUND 28: no "🎁 Gift" header label
-                                        // above the text (owner's order).
-                                        // ROUND 34: the bubble itself is no
-                                        // longer plain either — the wrap
-                                        // layer behind this column (see
-                                        // RdOpenedGiftWrap) keeps the text
-                                        // INSIDE the gift, Instagram-style,
-                                        // and the text colour is forced
-                                        // white on the wrap (bubbleText).
-                                        // The sealed wrap above is untouched;
-                                        // list previews still say
-                                        // "Gift message".
                                         if (m.replyQuote != null) {
                                             // ROUND 79 (WS-2): the quote
                                             // strip SHOWS what it answers
@@ -2287,10 +1534,7 @@ private fun RdBubbleRow(
                                         // are detected + styled, and the
                                         // first one grows an IG-style
                                         // preview card under the text (see
-                                        // LinkPreview.kt). The sealed gift
-                                        // never reaches this branch — its
-                                        // text is not composed at all, so
-                                        // nothing can be fetched for it.
+                                        // LinkPreview.kt).
                                         val msgLink = remember(m.text) { firstLinkIn(m.text) }
                                         // ROUND 63: the text carries its
                                         // in-bubble time IN FLOW beside
@@ -2303,7 +1547,7 @@ private fun RdBubbleRow(
                                         RdTimedText(
                                             m = m,
                                             text = m.text, color = bubbleText,
-                                            linkColor = if (m.me || openedGift) Color.White else RdRose,
+                                            linkColor = if (m.me) Color.White else RdRose,
                                             fontSize = if (loneEmoji != null) 34.sp else textSp.sp,
                                             fontFamily = emojiFont,
                                             timeColor = bubbleText.copy(alpha = 0.65f),
@@ -2334,44 +1578,9 @@ private fun RdBubbleRow(
                                         // the text's last line inside
                                         // RdTimedText above (or on its
                                         // own line under a full last
-                                        // line). The sealed gift above
-                                        // never reaches this branch; an
-                                        // opened gift does, like any text.
-                                    }
+                                        // line).
                                 }
                             }
-                        }
-                        when (m.fx) {
-                            "hearts" -> RdFxHeartsDressing()
-                            "fire" -> RdFxFireFlames()
-                            "confetti" -> RdFxConfettiDressing(m.id.hashCode())
-                        }
-                        if (sealedGift) {
-                            // the gift bow, overlapping the wrap's top edge —
-                            // out here because the bubble column clips its own
-                            // content; it swells + fades with the unwrap.
-                            Box(
-                                Modifier.align(Alignment.TopCenter).offset(y = (-12).dp)
-                                    .graphicsLayer {
-                                        alpha = 1f - unwrapP.value
-                                        val s = 1f + 0.45f * unwrapP.value
-                                        scaleX = s; scaleY = s
-                                    },
-                            ) { EmojiGlyph("🎀", 26.dp) }
-                        }
-                        if (openedGift) {
-                            // ROUND 34: the opened wrap's bow — a smaller
-                            // 🎀 pinned at the top edge, permanent like the
-                            // wrap itself (the unwrap bow above has faded
-                            // out by the time this state exists). Out here
-                            // for the same clip reason as the sealed bow.
-                            // ROUND 39: TopCenter + the −10 dp offset put
-                            // the 20 dp glyph's centre exactly ON the top
-                            // border, at the point where the wrap's
-                            // vertical band meets it — the knot point.
-                            Box(
-                                Modifier.align(Alignment.TopCenter).offset(y = (-10).dp),
-                            ) { EmojiGlyph("🎀", 20.dp) }
                         }
                     }
                     if (m.starredByMe) {
@@ -2572,7 +1781,7 @@ private fun RdVideoBubble(m: TikuMessage) {
  *  arm a view allowance for the NEXT photo or video sent from that
  *  sheet. Sends in this app are instant — there is no preview/confirm
  *  step to hang a selector on — so the choice lives where the send is
- *  picked, the fx picker's arm pattern miniaturised. The arm is
+ *  picked, an arm pattern miniaturised. The arm is
  *  consumed by the next photo/video send only; audio and text ignore
  *  it, and it survives the sheet closing until a send consumes it. */
 @Composable
@@ -3448,18 +2657,9 @@ fun RdChatInput(
     /** ROUND 15: composer camera (IG-style). Default no-op keeps direct
      *  framings of this input (screenshot harness) compiling unchanged. */
     onCamera: () -> Unit = {},
-    /** ROUND 22: the armed send effect (fx kind, null = none) + its
-     *  controls. The sparkles button takes the composer's left slot
-     *  whenever the field holds text (IG's effects-slot behaviour — the
-     *  camera sits there only while the field is empty); the armed chip
-     *  rides above the row with a ✕ to disarm. Defaults keep direct
-     *  framings of this input compiling unchanged. */
-    fxArmed: String? = null,
-    onFxClick: () -> Unit = {},
-    onFxDisarm: () -> Unit = {},
     /** ROUND 26: the shared chat theme, or null = Default. When set,
-     *  the composer pill + reply strip + fx chip wear the theme's
-     *  composer colours instead of the glass skin. */
+     *  the composer pill + reply strip wear the theme's composer
+     *  colours instead of the glass skin. */
     theme: ChatTheme? = null,
     /** ROUND 57 (Fix 2): edit mode — while true, the "Editing message"
      *  banner rides above the pill and the caller's Send replaces the
@@ -3658,32 +2858,6 @@ fun RdChatInput(
                 Text("✕", color = contentCol, fontSize = 16.sp, modifier = Modifier.rdPress(onClearReply).padding(6.dp))
             }
         }
-        // ROUND 22: the armed-effect chip (mirrors the reply strip's
-        // glass language). lastFxDef keeps the chip's content composed
-        // through its own exit animation after disarm.
-        var lastFxDef by remember { mutableStateOf<FxDef?>(null) }
-        LaunchedEffect(fxArmed) { if (fxArmed != null) lastFxDef = fxDef(fxArmed) }
-        AnimatedVisibility(
-            visible = fxArmed != null,
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically(),
-        ) {
-            val def = fxDef(fxArmed) ?: lastFxDef
-            if (def != null) {
-                Row(
-                    Modifier.then(barMod(RoundedCornerShape(999.dp))).padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    EmojiGlyph(def.glyph, 16.dp)
-                    Spacer(Modifier.width(7.dp))
-                    Text(def.name, color = contentCol, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, fontFamily = PoppinsFamily)
-                    Text(
-                        "✕", color = subCol, fontSize = 13.sp,
-                        modifier = Modifier.rdPress(onFxDisarm).padding(start = 8.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
-                    )
-                }
-            }
-        }
         // ROUND 79 (WS-5): the @mention sheet — the slash sheet's
         // sibling, shown only when a caller passed mention
         // candidates (the companion) and the text ends in an "@…"
@@ -3741,21 +2915,21 @@ fun RdChatInput(
         // ROUND 42: the slash-command sheet — the owner's ask: typing
         // "/" pops the command list so a tap replaces typing it all.
         // Visible only while the field is a bare slash-prefixed
-        // SINGLE token (no space yet), with no reply target and no
-        // armed effect (the two states sendCurrent treats specially);
-        // the live filter is a plain prefix match on the token. A tap
-        // fills "<name> " — the trailing space ends the token, so the
-        // sheet closes itself and never reopens over the finished
-        // command. Focus and the IME are never touched. (ROUND 52:
-        // the tap goes through insertSlashCommand, which also places
-        // the caret after the trailing space — the Round-42 claim
-        // that a plain String rewrite did that was wrong on device:
-        // the caret reset to 0 and typing broke the token.)
+        // SINGLE token (no space yet), with no reply target (the state
+        // sendCurrent treats specially); the live filter is a plain
+        // prefix match on the token. A tap fills "<name> " — the
+        // trailing space ends the token, so the sheet closes itself
+        // and never reopens over the finished command. Focus and the
+        // IME are never touched. (ROUND 52: the tap goes through
+        // insertSlashCommand, which also places the caret after the
+        // trailing space — the Round-42 claim that a plain String
+        // rewrite did that was wrong on device: the caret reset to 0
+        // and typing broke the token.)
         // lastSlashMatches keeps the rows composed through the exit
-        // animation, the fx chip's trick above.
+        // animation, the reply strip's trick above.
         val slashMatches = if (
             value.startsWith("/") && !value.contains(' ') &&
-            replyText == null && fxArmed == null && !recording && !editing
+            replyText == null && !recording && !editing
         ) SlashCommands.filter { it.name.startsWith(value.lowercase()) } else emptyList()
         var lastSlashMatches by remember { mutableStateOf<List<SlashCommand>>(emptyList()) }
         LaunchedEffect(slashMatches) { if (slashMatches.isNotEmpty()) lastSlashMatches = slashMatches }
@@ -3813,25 +2987,6 @@ fun RdChatInput(
                     Icon(Icons.Filled.Send, null, tint = Color.White, modifier = Modifier.size(20.dp))
                 }
             } else {
-                // ROUND 22: the effects button — the left slot whenever
-                // the field holds text (the camera below owns the slot
-                // only while it is empty, so the two swap in place).
-                // A vector sparkles glyph (Icons.kt), never an emoji.
-                // Lit in the accent while an effect is armed.
-                AnimatedVisibility(
-                    visible = value.isNotBlank(),
-                    enter = fadeIn(tween(160)) + expandHorizontally(expandFrom = Alignment.Start),
-                    exit = fadeOut(tween(120)) + shrinkHorizontally(shrinkTowards = Alignment.Start),
-                ) {
-                    Box(
-                        Modifier.padding(end = 6.dp).size(40.dp).clip(CircleShape)
-                            .background(if (fxArmed != null) accent else faintBg)
-                            .rdPress(onFxClick),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        TikuSparklesIcon(Modifier.size(20.dp), tint = if (fxArmed != null) Color.White else contentCol)
-                    }
-                }
                 AnimatedVisibility(
                     visible = showCamera,
                     enter = fadeIn(tween(160)) + expandHorizontally(expandFrom = Alignment.Start),
@@ -4104,7 +3259,7 @@ private fun RdChatContent(thread: ChatThread) {
     // just on dispose, so it survives Back and process death), and
     // cleared by that same write-back whenever a send empties the
     // field: every sendCurrent branch that enqueues a message sets
-    // input = "" (plain / fx / edit / slash-command / vision paths
+    // input = "" (plain / edit / slash-command / vision paths
     // alike), and a send refused before enqueueing (busy AI gate)
     // returns with the field untouched, so its draft stands.
     var input by remember(threadId) { mutableStateOf(DraftStore.getChat(threadId)) }
@@ -4247,15 +3402,10 @@ private fun RdChatContent(thread: ChatThread) {
     val recorder = remember { VoiceRecorder(ctx) }
     val player = remember { VoicePlayer() }
     var playingId by remember { mutableStateOf<String?>(null) }
-    // ---- ROUND 22: message-effects state ----
-    /** The effect armed for the NEXT send (fx kind), or null. Chosen in
-     *  the picker sheet, shown as the chip above the composer, consumed
-     *  by sendCurrent. */
-    var armedFx by remember(threadId) { mutableStateOf<String?>(null) }
     /** ROUND 31: the view-once allowance armed for the NEXT photo/video
      *  send (1 or 2), or null = unlimited. Chosen in the attach sheet /
      *  camera chooser (see RdVoArmRow), consumed by whichever media
-     *  launcher fires next — the media twin of [armedFx]. */
+     *  launcher fires next. */
     var armedVo by remember(threadId) { mutableStateOf<Int?>(null) }
     /** ROUND 37: the in-flight Tika ask for THIS chat — the transient
      *  indicator's label ("Tika is thinking…" / "Tika is creating…"),
@@ -4268,54 +3418,6 @@ private fun RdChatContent(thread: ChatThread) {
      *  app-lifetime scope, so leaving this screen mid-flight neither
      *  kills the generation nor drops the gate/indicator: re-entering
      *  the chat reads the same entry and the reply still lands. */
-    var fxPickerOpen by remember(threadId) { mutableStateOf(false) }
-    /** The running overlay playback: fx kind to play key ("<msgId>#<n>").
-     *  The counter makes every playback — first play or tap replay — a
-     *  fresh key, so the overlay's Animatable restarts cleanly. */
-    var fxPlay by remember(threadId) { mutableStateOf<Pair<String, String>?>(null) }
-    var fxPlaySeq by remember(threadId) { mutableIntStateOf(0) }
-    /** The anchor of the running playback: fx hearts / fire erupt
-     *  around their bubble (the row reports its position into
-     *  [fxAnchorMap]); every other playback is screen-wide (null). */
-    var fxPlayAnchor by remember(threadId) { mutableStateOf<FxAnchor?>(null) }
-    /** ROUND 25: the running EmojiFxOverlay playback (the owner's
-     *  design): design kind index to play key, same "<msgId>#<n>"
-     *  scheme as [fxPlay]. The two playbacks are mutually exclusive —
-     *  starting one clears the other, so a single effect owns the
-     *  screen at a time, exactly like the single-state Round-24
-     *  design. */
-    var emojiFxPlay by remember(threadId) { mutableStateOf<Pair<Int, String>?>(null) }
-    /** ROUND 66: the running EmojiFx2Overlay playback (the owner's
-     *  Chat Emoji Effects file): SP spec index to play key, same
-     *  "<msgId>#<n>" scheme. Mutually exclusive with [fxPlay] and
-     *  [emojiFxPlay] — starting any one playback clears the other
-     *  two, so a single effect owns the screen at a time. */
-    var emojiFx2Play by remember(threadId) { mutableStateOf<Pair<Int, String>?>(null) }
-    /** Bubble anchors by message id. A plain map on purpose: it is
-     *  read only at play time, so layout callbacks never recompose. */
-    val fxAnchorMap = remember(threadId) { mutableMapOf<String, FxAnchor>() }
-    /** ROUND 24 — the durable played logs (fx kinds in one file,
-     *  single-emoji effects in the other). An effect auto-plays the
-     *  FIRST time its message is rendered for this account and never
-     *  again on its own; only a bubble tap replays, bypassing the logs
-     *  on purpose. (ROUND 22's in-memory tail-only set + priming are
-     *  gone: first DISPLAY is the trigger now, not becoming the tail.)
-     *  ROUND 28 — the logs are PER ACCOUNT: the prefs file name carries
-     *  the signed-in uid. The old per-device files let the sender's
-     *  play consume the recipient's first view whenever both accounts
-     *  shared one phone, so the other side never saw the effect; now
-     *  every account's first view plays. The pre-28 files are simply
-     *  abandoned (effects may auto-play once more per account — the
-     *  accepted migration). The remember is keyed on the uid, so an
-     *  account switch rebinds the logs even if this screen never left
-     *  composition; a missing uid falls back to the "anon" namespace
-     *  instead of crashing. */
-    val fxUid = (if (Config.PREVIEW_UI_ONLY) "me" else FirebaseEngine.myUid())
-        .filter { it.isLetterOrDigit() || it == '-' || it == '_' }
-        .take(64)
-        .ifEmpty { "anon" }
-    val fxPlayedLog = remember(fxUid) { FxPlayedLog(ctx.getSharedPreferences("tiku_fx_played_$fxUid", Context.MODE_PRIVATE)) }
-    val emojiFxPlayedLog = remember(fxUid) { FxPlayedLog(ctx.getSharedPreferences("tiku_emoji_fx_played_$fxUid", Context.MODE_PRIVATE)) }
     // ---- ROUND 22 (insta port): bubble entrance-pop bookkeeping ----
     /** Ids this screen has already accounted for: everything present
      *  at prime time (the whole loaded history) plus every arrival
@@ -4329,54 +3431,6 @@ private fun RdChatContent(thread: ChatThread) {
      *  up when it landed) renders statically instead of popping out
      *  of context. */
     var popFresh by remember(threadId) { mutableStateOf<Set<String>>(emptySet()) }
-    /** Opened gift ids — per-account and DURABLE (SharedPreferences):
-     *  a gift unwraps once for this account and stays a normal bubble
-     *  across restarts, exactly like IG. Local-only by design: nothing
-     *  about opening is written to the server. ROUND 28b — the prefs
-     *  file carries the same uid namespace as the played logs above:
-     *  per-device storage let the sender's unwrap consume the
-     *  recipient's sealed surprise whenever both accounts shared one
-     *  phone; now every account unwraps for itself. The pre-28b file
-     *  is abandoned like the pre-28 logs (gifts show sealed once more
-     *  per account — the accepted migration). The remember is keyed
-     *  on the uid, so an account switch rebinds it. */
-    val giftPrefs = remember(fxUid) { ctx.getSharedPreferences("tiku_fx_gifts_$fxUid", Context.MODE_PRIVATE) }
-    var openedGifts by remember(threadId, fxUid) {
-        mutableStateOf(giftPrefs.getStringSet("opened", emptySet())?.toSet() ?: emptySet())
-    }
-    fun playFx(kind: String, msgId: String, anchored: Boolean = false) {
-        fxPlaySeq += 1
-        emojiFxPlay = null
-        emojiFx2Play = null
-        fxPlayAnchor = if (anchored) fxAnchorMap[msgId] else null
-        fxPlay = kind to "$msgId#$fxPlaySeq"
-    }
-    /** ROUND 25: start an EmojiFxOverlay playback. Screen-wide by
-     *  design (the design's stage IS the full chat), so any running
-     *  RdFxOverlay playback and its anchor are cleared. */
-    fun playEmojiFx(kindIdx: Int, msgId: String) {
-        fxPlaySeq += 1
-        fxPlay = null
-        fxPlayAnchor = null
-        emojiFx2Play = null
-        emojiFxPlay = kindIdx to "$msgId#$fxPlaySeq"
-    }
-    /** ROUND 66: start an EmojiFx2Overlay playback. Screen-wide by
-     *  design (the file's stage IS the full chat), so any running
-     *  RdFxOverlay / EmojiFxOverlay playback is cleared. */
-    fun playEmojiFx2(specIdx: Int, msgId: String) {
-        fxPlaySeq += 1
-        fxPlay = null
-        fxPlayAnchor = null
-        emojiFxPlay = null
-        emojiFx2Play = specIdx to "$msgId#$fxPlaySeq"
-    }
-    fun openGift(id: String) {
-        if (id in openedGifts) return
-        openedGifts = openedGifts + id
-        giftPrefs.edit().putStringSet("opened", openedGifts).apply()
-    }
-    // ROUND 19: the list state STARTS at the tail (the thread's messages
     // are already in state when this screen first composes) — opening a
     // chat never flashes the top of the history before settling. The
     // settle effect below remains as the backstop for lists that grow
@@ -4447,7 +3501,7 @@ private fun RdChatContent(thread: ChatThread) {
     ) { uris ->
         if (uris.isNotEmpty()) {
             // ROUND 31: the armed view-once allowance rides this pick
-            // and is consumed by it (the media twin of the fx arm) —
+            // and is consumed by it (the media twin of the text arm) —
             // with a multi-pick the whole batch is the one pick, so
             // the allowance applies to every photo in it.
             // ROUND 85 (WS-F): the batch now STAGES in the composer
@@ -5062,7 +4116,7 @@ private fun RdChatContent(thread: ChatThread) {
         // /tika (AiJobs.thinking) — one AI job per chat at a time,
         // whichever kind it is. A failed build posts NOTHING — just
         // a toast.
-        val gamePrompt = if (replyTarget == null && armedFx == null) gameCommand(v) else null
+        val gamePrompt = if (replyTarget == null) gameCommand(v) else null
         if (gamePrompt != null) {
             if (AiJobs.thinking[threadId] != null) {
                 AppState.toast("Tika is busy with the previous task")
@@ -5107,7 +4161,7 @@ private fun RdChatContent(thread: ChatThread) {
         // history, no other messages or images — is ever sent). A
         // bare "/tiku" reply asks the default describe-it question.
         val visionTarget = replyTarget?.takeIf { it.kind == MsgKind.IMAGE }
-        val visionQuestion = if (visionTarget != null && armedFx == null) {
+        val visionQuestion = if (visionTarget != null) {
             val lower = v.lowercase()
             when {
                 lower == "/tiku" -> ""
@@ -5125,7 +4179,7 @@ private fun RdChatContent(thread: ChatThread) {
             val snapshot = visionTarget.photo
             // ROUND 82: the command message's id links the job to it
             // — deleting this message cancels the job (AiJobs).
-            val cmdId = AppState.repo.sendReply(threadId, v, replyQuoteLabel(visionTarget), null, visionTarget.id)
+            val cmdId = AppState.repo.sendReply(threadId, v, replyQuoteLabel(visionTarget), visionTarget.id)
             input = ""; replyTarget = null
             scope.launch { AppState.repo.setTyping(threadId, false) }
             // ROUND 71 (Fix 3): AiJobs owns the job (app scope) and
@@ -5160,7 +4214,7 @@ private fun RdChatContent(thread: ChatThread) {
             }
             return
         }
-        val cmd = if (replyTarget == null && armedFx == null) tikaCommand(v) else null
+        val cmd = if (replyTarget == null) tikaCommand(v) else null
         if (cmd != null) {
             if (AiJobs.thinking[threadId] != null) {
                 AppState.toast("Tika is still answering the previous one")
@@ -5205,15 +4259,11 @@ private fun RdChatContent(thread: ChatThread) {
             }
             return
         }
-        // ROUND 22: the armed effect (if any) rides this one send and is
-        // consumed by it — the chip clears with the field. NOTE (keyboard
-        // invariant): nothing on this path touches focus or the IME —
-        // no hide(), no clearFocus, and the hoisted input state simply
-        // empties — so the keyboard stays exactly where it was, open,
-        // with the field still focused for the next message.
-        val fx = armedFx
-        AppState.repo.sendReply(threadId, v, replyTarget?.let { replyQuoteLabel(it) }, fx, replyTarget?.id)
-        armedFx = null
+        // NOTE (keyboard invariant): nothing on this path touches focus
+        // or the IME — no hide(), no clearFocus, and the hoisted input
+        // state simply empties — so the keyboard stays exactly where it
+        // was, open, with the field still focused for the next message.
+        AppState.repo.sendReply(threadId, v, replyTarget?.let { replyQuoteLabel(it) }, replyTarget?.id)
         input = ""; replyTarget = null
         scope.launch { AppState.repo.setTyping(threadId, false) }
     }
@@ -5559,46 +4609,6 @@ private fun RdChatContent(thread: ChatThread) {
                     // too — a message simply appears, the ONE coalesced
                     // glide shifts the list, and the stable keys keep
                     // prepend/echo positions exact.
-                    // ROUND 24 — first-display effect playback: the
-                    // FIRST time this message renders for THIS ACCOUNT
-                    // (ROUND 28: the played logs are per-account) its
-                    // effect plays (fx kinds anchored to the
-                    // bubble; lone-emoji effects screen-wide) and the
-                    // durable log marks it, so scroll-backs,
-                    // recompositions, the server echo (same
-                    // client-chosen id) and later visits never replay
-                    // it. A row composed while scrolling into view
-                    // counts as displayed — that IS first sight.
-                    LaunchedEffect(m.id) {
-                        val k = m.fx
-                        if (k == "fire" || k == "confetti" || k == "hearts") {
-                            if (!fxPlayedLog.seen(m.id)) {
-                                fxPlayedLog.mark(m.id)
-                                playFx(k, m.id, anchored = true)
-                            }
-                        } else if (k == null) {
-                            // ROUND 25: the owner's design emojis
-                            // route to EmojiFxOverlay; the Round-24
-                            // families keep RdFxOverlay. Both share
-                            // this ONE durable played log, so a message
-                            // auto-plays exactly once per account,
-                            // whichever engine renders it.
-                            // ROUND 66: the owner's Chat Emoji Effects
-                            // file routes FIRST (EmojiFx2Overlay) —
-                            // except 😘, which has no Fx2 entry by
-                            // construction and falls through to the
-                            // Round-25 design kind 1 exactly as before.
-                            val fk = singleEmojiFx2Kind(m)
-                            val dk = if (fk == null) singleEmojiDesignKind(m) else null
-                            val ek = if (fk == null && dk == null) singleEmojiOverlayKind(m) else null
-                            if ((fk != null || dk != null || ek != null) && !emojiFxPlayedLog.seen(m.id)) {
-                                emojiFxPlayedLog.mark(m.id)
-                                if (fk != null) playEmojiFx2(fk, m.id)
-                                else if (dk != null) playEmojiFx(dk, m.id)
-                                else playFx(ek!!, m.id)
-                            }
-                        }
-                    }
                     Column {
                         // ROUND 78 (WS-2): the IG-style time separator
                         // for a conversation jump (see timeSeparator
@@ -5871,32 +4881,6 @@ private fun RdChatContent(thread: ChatThread) {
                                 // ROUND 22 (insta port): pop only while
                                 // this tail arrival is inside its window
                                 animateIn = m.id in popFresh,
-                                // ROUND 22: gift seal state + effect taps
-                                fxOpened = m.id in openedGifts,
-                                onFxTap = { msg ->
-                                    when (msg.fx) {
-                                        "gift" -> openGift(msg.id)
-                                        "fire", "confetti", "hearts" -> playFx(msg.fx!!, msg.id, anchored = true)
-                                        // ROUND 24 + 25 + 66: a lone-emoji
-                                        // message replays its text-derived
-                                        // effect — the owner's Chat Emoji
-                                        // Effects file first (😘 has no
-                                        // entry there and falls through),
-                                        // the Round-25 design kinds next,
-                                        // Round-24 families last.
-                                        null -> {
-                                            val fk = singleEmojiFx2Kind(msg)
-                                            if (fk != null) playEmojiFx2(fk, msg.id)
-                                            else {
-                                                val dk = singleEmojiDesignKind(msg)
-                                                if (dk != null) playEmojiFx(dk, msg.id)
-                                                else singleEmojiOverlayKind(msg)?.let { playFx(it, msg.id) }
-                                            }
-                                        }
-                                    }
-                                },
-                                // ROUND 24: bubble anchor for fx playback
-                                onBubblePositioned = { a -> fxAnchorMap[m.id] = a },
                                 // ROUND 89: a YouTube link in this bubble
                                 // offers Watch Together (see watchLinkUrl).
                                 onYouTubeLink = { watchLinkUrl = it },
@@ -6001,9 +4985,6 @@ private fun RdChatContent(thread: ChatThread) {
                 val pinnedMsg = thread.messages.firstOrNull { it.id == pinId }
                 val pinPreview = when {
                     pinnedMsg?.undecryptable == true -> "This message can't be opened on this phone"
-                    // ROUND 22: a pinned gift previews as a gift — the
-                    // strip must not leak the sealed text either.
-                    pinnedMsg?.fx == "gift" -> "Gift message"
                     else -> when (pinnedMsg?.kind) {
                     MsgKind.IMAGE -> "Photo"
                     MsgKind.VOICE -> "Voice message"
@@ -6156,10 +5137,6 @@ private fun RdChatContent(thread: ChatThread) {
                         input = ""
                         scope.launch { AppState.repo.setTyping(threadId, false) }
                     },
-                    // ROUND 22: message effects — arm state + picker
-                    fxArmed = armedFx,
-                    onFxClick = { fxPickerOpen = true },
-                    onFxDisarm = { armedFx = null },
                     // ROUND 85 (WS-F): the staged-media strip — the
                     // items render from this chat's staging list; ✕
                     // drops the item (a staged VIDEO's cache file is
@@ -6336,12 +5313,6 @@ private fun RdChatContent(thread: ChatThread) {
                                 Modifier.width(160.dp).height(190.dp).clip(RoundedCornerShape(22.dp)),
                                 contentScale = ContentScale.Crop,
                             )
-                        } else if (mm.fx == "gift" && mm.id !in openedGifts) {
-                            // ROUND 22 + 24: an unopened gift previews
-                            // as its wrap — the same pink pill the
-                            // bubble wears; the menu never shows the
-                            // sealed text.
-                            Box(Modifier.widthIn(max = 280.dp)) { RdGiftWrapPill() }
                         } else {
                             Text(
                                 if (mm.kind == MsgKind.TEXT) mm.text else replyQuoteLabel(mm),
@@ -6432,7 +5403,7 @@ private fun RdChatContent(thread: ChatThread) {
                                 Text("↩", color = Color.White, fontSize = 20.sp)
                             }
                             // ROUND 57 (Fix 2): Edit — MY OWN text
-                            // messages only (fx text included; media,
+                            // messages only (media,
                             // games and AI messages never), at ANY age
                             // (no time cutoff, owner's order), and only
                             // once the send has landed (a SENDING doc
@@ -6459,10 +5430,7 @@ private fun RdChatContent(thread: ChatThread) {
                                     Icon(Icons.Filled.Star, null, tint = if (mm.starredByMe) Color(0xFFFFC857) else Color.White, modifier = Modifier.size(22.dp))
                                 }
                             }
-                            // ROUND 22: Copy is withheld for an
-                            // unopened gift — copying would hand out
-                            // the sealed text without opening it.
-                            if (mm.kind == MsgKind.TEXT && !(mm.fx == "gift" && mm.id !in openedGifts)) {
+                            if (mm.kind == MsgKind.TEXT) {
                                 RdDivider1()
                                 RdMenuItem("Copy", onClick = {
                                     clipboard.setText(AnnotatedString(mm.text))
@@ -6477,7 +5445,6 @@ private fun RdChatContent(thread: ChatThread) {
                             if (canEdit) {
                                 RdMenuItem("Edit", onClick = {
                                     replyTarget = null
-                                    armedFx = null
                                     editingMsg = mm
                                     input = mm.text
                                     menuMsg = null
@@ -6797,89 +5764,6 @@ private fun RdChatContent(thread: ChatThread) {
             }
         }
 
-        // ---- ROUND 22 + 24: message-effects picker ----
-        // The attach sheet's glass language: four effect rows (a live
-        // mini preview of the typed text inside the effect + name +
-        // one-line blurb, a rose tick on the armed one) over a
-        // "No effect" row. Choosing arms the effect for the next send
-        // and closes; the composer chip is the visible armed state.
-        AnimatedVisibility(
-            visible = fxPickerOpen,
-            enter = fadeIn(), exit = fadeOut(),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            Box(
-                Modifier.fillMaxSize().background(Color.Black.copy(0.55f))
-                    .clickable(remember { MutableInteractionSource() }, null) { fxPickerOpen = false },
-                contentAlignment = Alignment.BottomCenter,
-            ) {
-                Column(
-                    Modifier.padding(14.dp).fillMaxWidth().animateEnterExit(
-                        enter = slideInVertically(spring(0.85f, 360f)) { it } + fadeIn(),
-                        exit = slideOutVertically(tween(220, easing = RdEase)) { it } + fadeOut(),
-                    ).chatGlass(haze, RoundedCornerShape(28.dp), 0.1f).padding(8.dp),
-                ) {
-                    Text(
-                        "Send with effect", color = RdSub, fontSize = 12.5.sp,
-                        modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp), fontFamily = InterTight,)
-                    // ROUND 24: every row previews the CURRENT typed
-                    // text rendered inside the effect — a mini dressed
-                    // bubble (gift: the sealed mini wrap, text hidden),
-                    // the way Instagram's tray shows your own words in
-                    // each effect before you choose.
-                    val fxPreviewText = input.trim().ifEmpty { "Hello" }
-                        .let { if (it.length > 14) it.take(14) + "…" else it }
-                    RdMessageFx.forEach { def ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth().rdPress {
-                                armedFx = def.kind
-                                fxPickerOpen = false
-                            }.padding(16.dp),
-                        ) {
-                            Box(
-                                Modifier.width(128.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                // ROUND 26: the tray previews MY bubble —
-                                // under a theme it previews in the theme's
-                                // own-bubble colour (solid pair).
-                                RdFxMiniPreview(
-                                    def.kind, fxPreviewText,
-                                    if (chatTheme != null) chatTheme.ownBubble to chatTheme.ownBubble else acc,
-                                )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(def.name, color = Color.White, fontSize = 15.sp, fontFamily = PoppinsFamily)
-                                Text(def.blurb, color = RdSub, fontSize = 12.sp, fontFamily = PoppinsFamily)
-                            }
-                            if (armedFx == def.kind) {
-                                Text("✓", color = RdRose, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth().rdPress {
-                            armedFx = null
-                            fxPickerOpen = false
-                        }.padding(16.dp),
-                    ) {
-                        Icon(Icons.Filled.Block, null, tint = RdSub, modifier = Modifier.size(24.dp))
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("No effect", color = Color.White, fontSize = 15.sp, fontFamily = PoppinsFamily)
-                            Text("Send it plain", color = RdSub, fontSize = 12.sp, fontFamily = PoppinsFamily)
-                        }
-                        if (armedFx == null) {
-                            Text("✓", color = RdRose, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-        }
-
         // ---- full-screen image viewer ----
         viewerMsg?.let { vm ->
             ImageViewerOverlay(vm, saveAllowed = voSaveAllowed(vm)) { viewerMsg = null }
@@ -6903,47 +5787,6 @@ private fun RdChatContent(thread: ChatThread) {
                     }
                 },
             ) { videoViewerMsg = null }
-        }
-
-        // ---- ROUND 22 + 24: effect playback overlay ----
-        // Topmost in the chat root. RdFxOverlay has no pointer input of
-        // its own, so taps fall through to the list beneath while it
-        // runs. The clear is key-checked: a replay started mid-flight
-        // replaces the key, and the old playback's finally must not
-        // clear the new one. fxPlayAnchor anchors fx hearts / fire to
-        // their bubble; everything else plays screen-wide (null).
-        fxPlay?.let { (kind, playKey) ->
-            RdFxOverlay(kind, playKey, fxPlayAnchor) {
-                if (fxPlay?.second == playKey) fxPlay = null
-            }
-        }
-
-        // ---- ROUND 25: the owner's EmojiFx design overlay ----
-        // Same host position and key-checked clear as RdFxOverlay
-        // above. key(playKey) gives every playback a FRESH overlay
-        // (fresh Fx engine), so a tap replay mid-flight restarts the
-        // design cleanly instead of resuming a half-run show. The
-        // overlay is transparent and carries no pointer input.
-        emojiFxPlay?.let { (kindIdx, playKey) ->
-            key(playKey) {
-                EmojiFxOverlay(kindIdx) {
-                    if (emojiFxPlay?.second == playKey) emojiFxPlay = null
-                }
-            }
-        }
-
-        // ---- ROUND 66: the owner's Chat Emoji Effects overlay ----
-        // Same host position and key-checked clear as the Round-25
-        // overlay above. key(playKey) gives every playback a FRESH
-        // overlay (fresh Fx2 engine), so a tap replay mid-flight
-        // restarts the show cleanly. The overlay is transparent and
-        // carries no pointer input.
-        emojiFx2Play?.let { (specIdx, playKey) ->
-            key(playKey) {
-                EmojiFx2Overlay(specIdx) {
-                    if (emojiFx2Play?.second == playKey) emojiFx2Play = null
-                }
-            }
         }
 
         // ---- ROUND 68 (WS9): full profile picture (topmost) ----

@@ -658,27 +658,14 @@ private fun RdIProfilePage(thread: ChatThread, onPhotoClick: () -> Unit = {}, on
 @Composable
 private fun RdISearchPage(thread: ChatThread, onBack: () -> Unit) {
     var q by remember { mutableStateOf("") }
-    // ROUND 22 (parent): an UNOPENED gift message is sealed on this
-    // surface too — it can neither match a search (its text stays
-    // unguessable) nor render. Opened gifts behave as normal text.
-    val giftCtx = LocalContext.current
-    // ROUND 28b: same per-account namespace as Chat.kt's gift store —
-    // this reader must look in the signed-in account's file, or a gift
-    // opened in chat would still count as sealed here.
-    val giftUid = (if (Config.PREVIEW_UI_ONLY) "me" else FirebaseEngine.myUid())
-        .filter { it.isLetterOrDigit() || it == '-' || it == '_' }
-        .take(64)
-        .ifEmpty { "anon" }
-    val giftOpened = remember(giftUid) {
-        giftCtx.getSharedPreferences("tiku_fx_gifts_$giftUid", Context.MODE_PRIVATE)
-            .getStringSet("opened", emptySet())?.toSet() ?: emptySet()
-    }
+    // ROUND 93: the old gift-sealed exclusion is gone with the emoji
+    // effects — a former gift message is plain text and searches like
+    // any other text message.
     val results = if (q.isBlank()) {
         emptyList()
     } else {
         thread.messages.filter {
             !it.deletedForMe && it.kind == MsgKind.TEXT &&
-                !(it.fx == "gift" && it.id !in giftOpened) &&
                 it.text.contains(q, ignoreCase = true)
         }
     }

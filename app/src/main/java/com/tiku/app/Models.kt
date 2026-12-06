@@ -116,17 +116,14 @@ data class TikuMessage(
      *  a copy whose plaintext this device already holds. */
     val undecryptable: Boolean = false,
     // ---- round 22 (appended last, same discipline) ----
-    /** Instagram-style send effect (Firestore `fx`, plaintext metadata
-     *  exactly like `reaction`): "gift" | "fire" | "confetti" |
-     *  "hearts", null = no effect. The field is ADDITIVE — docs written
-     *  by older builds simply lack it (fx reads null), and older builds
-     *  reading a doc that carries it ignore the unknown field and render
-     *  the plain message, so cross-version messaging never breaks.
-     *  "gift" seals the text behind a tap-to-open wrap on every surface
-     *  (bubble, list preview, notification, reply quote) until THIS
-     *  device opens it; the other three are one-shot overlay animations
-     *  played when the message is sent / arrives in the open chat, and
-     *  replayed by tapping the bubble. TEXT messages only. */
+    /** The old Instagram-style send effect (Firestore `fx`).
+     *  ROUND 93: the emoji effects are REMOVED on the owner's order —
+     *  this field survives ONLY as schema: the engine still parses it
+     *  from docs older builds wrote, but no build-179+ surface renders
+     *  an effect, no send attaches it, and an fx-carrying message
+     *  renders as a plain message everywhere. The field itself stays
+     *  because the model is additive-only (removing it would churn
+     *  every constructor for zero behavioural gain). */
     val fx: String? = null,
     // ---- round 31 (appended last, same discipline) ----
     /** View-once allowance the SENDER chose for a PHOTO / VIDEO
@@ -594,9 +591,9 @@ object Schema {
              *  the same update as [delAll]. Additive — older tombstones
              *  lack it. Read only by the OWNER's client (vault log). */
             val delAt: Any? = null,
-            /** ROUND 22: Instagram-style send effect ("gift" | "fire" |
-             *  "confetti" | "hearts"); absent/null = none. Additive —
-             *  see [TikuMessage.fx]. */
+            /** ROUND 22 field, ROUND 93 status: parsed for schema
+             *  compatibility only — effects are removed; see
+             *  [TikuMessage.fx]. */
             val fx: String? = null,
             /** ROUND 31: view-once allowance for image/video (1 or 2);
              *  absent = unlimited. Additive — see [TikuMessage.vo]. */

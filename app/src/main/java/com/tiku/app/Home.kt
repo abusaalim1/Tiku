@@ -132,10 +132,6 @@ fun threadPreview(th: ChatThread): String {
     // sender destroyed) previews as deleted.
     if (last.deletedForEveryone && !retainedDeleted(last)) return "This message was deleted"
     if (last.undecryptable) return "Message"
-    // ROUND 22: a gift-wrapped message previews as a gift — its text
-    // stays sealed on EVERY surface until the chat is opened and the
-    // gift is tapped open there.
-    if (last.fx == "gift") return "Gift message"
     // ROUND 60: Nikah cards preview as themselves, not as their
     // old-build fallback line.
     if (last.nikah == "invite") return "💍 Nikah invitation"

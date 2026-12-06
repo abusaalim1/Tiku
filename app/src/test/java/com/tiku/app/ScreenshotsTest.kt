@@ -2473,81 +2473,52 @@ class ScreenshotsTest {
         shot("49-multi-photo-three-bubbles.png")
     }
 
-    // ---------- ROUND 66: Chat Emoji Effects (EmojiFx2) staging ----------
-    // The Fx2 overlay's TEST-ONLY stageT hook seeds the RNG and steps
-    // the engine in fixed 1/60 spec-second increments to an exact
-    // mid-animation spec-time, then holds that frame — deterministic
-    // particles for the capture. Production never passes stageT.
-    @Test fun shot56_fx2Heart() {
-        frame {
-            Box(Modifier.fillMaxSize().background(Color(0xFF101018))) {
-                EmojiFx2Overlay(specIdx = 0, onDone = {}, stageT = 1.05f)
-            }
+    // ---------- ROUND 93: emoji effects REMOVED — fx renders plain ----------
+    @Test fun shot142_fxMessageRendersPlain() {
+        val p = PreviewStore.people.first()
+        val id = PreviewRepo.startThreadWith(p)
+        AppState.updateThread(id) { th ->
+            th.messages.clear()
+            th.messages.addAll(
+                listOf(
+                    TikuMessage(
+                        id = "r93fx", senderUid = p.uid, kind = MsgKind.TEXT,
+                        text = "r93 fx purana", time = "10:00 AM",
+                        me = false, tsMs = todayAtR78(10, 0), fx = "hearts",
+                    ),
+                    TikuMessage(
+                        id = "r93gift", senderUid = "me", kind = MsgKind.TEXT,
+                        text = "r93 gift khula", time = "10:01 AM",
+                        me = true, tsMs = todayAtR78(10, 1), fx = "gift",
+                    ),
+                    TikuMessage(
+                        id = "r93kiss", senderUid = p.uid, kind = MsgKind.TEXT,
+                        text = "\uD83D\uDE18", time = "10:02 AM",
+                        me = false, tsMs = todayAtR78(10, 2),
+                    ),
+                ),
+            )
         }
+        frame { ChatScreen(id) }
         composeRule.waitForIdle()
-        shot("56-fx2-heart.png")
-    }
-
-    @Test fun shot57_fx2Fire() {
-        frame {
-            Box(Modifier.fillMaxSize().background(Color(0xFF101018))) {
-                EmojiFx2Overlay(specIdx = 9, onDone = {}, stageT = 1.2f)
-            }
-        }
-        composeRule.waitForIdle()
-        shot("57-fx2-fire.png")
-    }
-
-    @Test fun shot58_fx2Lol() {
-        frame {
-            Box(Modifier.fillMaxSize().background(Color(0xFF101018))) {
-                EmojiFx2Overlay(specIdx = 18, onDone = {}, stageT = 1.0f)
-            }
-        }
-        composeRule.waitForIdle()
-        shot("58-fx2-lol.png")
-    }
-
-    @Test fun shot59_fxKissRound25() {
-        // ROUND 66 (😘 hard rule proof — SUPERSEDED by ROUND 68/WS16):
-        // this stages the legacy Round-25 EmojiFxOverlay kind 1 engine
-        // itself (NOT the Fx2 engine) with the test clock paused,
-        // advanced to 1.3 s, mid-trail flight. The engine is retained,
-        // but since R68 😘 no longer ROUTES to it in chat — it plays
-        // the v10 'kiss' spec via Fx2 index 1 (see shot62 below).
-        // The owner's 2026-11-10 order named only 🖕/🍑 as keepers.
-        composeRule.mainClock.autoAdvance = false
-        frame {
-            Box(Modifier.fillMaxSize().background(Color(0xFF101018))) {
-                EmojiFxOverlay(kind = 1, onDone = {})
-            }
-        }
-        composeRule.mainClock.advanceTimeBy(1300)
-        shot("59-fx-kiss-round25.png")
-    }
-
-    // ---------- ROUND 68 (WS16): v10 effects — new routings ----------
-    @Test fun shot62_fx2KissV10() {
-        // 😘 now routes to the v10 'kiss' spec (Fx2 index 1): the
-        // t=2.0 triple-lips hit is mid-flight at stageT 2.0.
-        frame {
-            Box(Modifier.fillMaxSize().background(Color(0xFF101018))) {
-                EmojiFx2Overlay(specIdx = 1, onDone = {}, stageT = 2.0f)
-            }
-        }
-        composeRule.waitForIdle()
-        shot("62-fx2-kiss-v10.png")
-    }
-
-    @Test fun shot63_fx2LipsV10() {
-        // 💋 is a brand-new v10 spec (Fx2 index 21).
-        frame {
-            Box(Modifier.fillMaxSize().background(Color(0xFF101018))) {
-                EmojiFx2Overlay(specIdx = 21, onDone = {}, stageT = 1.0f)
-            }
-        }
-        composeRule.waitForIdle()
-        shot("63-fx2-lips-v10.png")
+        // The fx-carrying texts render as ordinary bubbles — no wrap,
+        // no dressing, no overlay.
+        org.junit.Assert.assertTrue(
+            "an fx=hearts message renders its text as a plain bubble",
+            composeRule.onAllNodesWithText("r93 fx purana", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "an fx=gift message renders its text openly (no sealed wrap)",
+            composeRule.onAllNodesWithText("r93 gift khula", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "no gift label survives anywhere on screen",
+            composeRule.onAllNodesWithText("Gift", substring = true)
+                .fetchSemanticsNodes().isEmpty(),
+        )
+        shot("142-fx-renders-plain.png")
     }
 
     @Test fun shot60_nikahCertificateDownload() {

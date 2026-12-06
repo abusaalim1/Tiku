@@ -60,11 +60,13 @@ import javax.crypto.SecretKey
  *       message; sessionId == invite message id; see listenWatchParty)
  *   moments/{uid}/items/{itemId} {quote, ts}
  */
-/** ROUND 22 — the Instagram-style send-effect kinds the `fx` message
- *  field may carry (see [TikuMessage.fx]). One shared vocabulary: the
- *  engine validates against it on both write and read, the chat UI
- *  renders from it. */
-val MESSAGE_FX_KINDS = setOf("gift", "fire", "confetti", "hearts")
+/** ROUND 93 — the emoji message effects (the old `fx` kinds "gift" /
+ *  "fire" / "confetti" / "hearts", the Round-25 centre-stage shows and
+ *  the Round-66/68 single-emoji shows) are REMOVED on the owner's
+ *  order. This build never writes an `fx` field and never renders one:
+ *  the value is still parsed in decryptDoc purely so the model stays
+ *  schema-compatible with docs older builds wrote (additive law) —
+ *  an fx-carrying message renders as a plain message everywhere. */
 
 /**
  * ROUND 77 (WS-B) — THE SEEN GATE, as a pure function. A chat may be
@@ -2771,11 +2773,10 @@ object FirebaseEngine : ChatRepo {
         @Suppress("UNCHECKED_CAST")
         val seenBy = (doc.get("seenBy") as? List<String>) ?: emptyList<String>()
         val tsMs = doc.getTimestamp("ts")?.toDate()?.time ?: 0L
-        // ROUND 22 — Instagram-style send effect (additive plaintext
-        // metadata, like `reaction`). Docs from older builds lack the
-        // field → null → plain render; unknown values are dropped here
-        // so a future effect kind can never confuse this build.
-        val fx = doc.getString("fx")?.takeIf { it in MESSAGE_FX_KINDS }
+        // ROUND 22 field, ROUND 93 status: parsed only so the model
+        // stays schema-compatible — this build never renders or
+        // attaches an effect (see the note at the top of this file).
+        val fx = doc.getString("fx")
         // ROUND 31 — view-once allowance (additive Int, image/video
         // only — see TikuMessage.vo). Docs from older builds lack the
         // field → null → unlimited; values outside 1..2 are dropped
@@ -3133,34 +3134,26 @@ object FirebaseEngine : ChatRepo {
     private fun newLocalId() = "m" + UUID.randomUUID().toString().replace("-", "")
 
     override fun sendText(id: String, text: String, quote: String?): String? =
-        sendTextFx(id, text, quote, null)
-
-    /** ROUND 22: the effect-carrying send. The local optimistic copy
-     *  carries [fx] from the start, so the sender's own bubble renders
-     *  the effect (gift wrap / overlay trigger) with zero wait, and the
-     *  server echo — same client-chosen id, fx read back by decryptDoc —
-     *  replaces it 1:1. Retry rides this same [local] through
-     *  [deliverText], so a failed effect send keeps its effect. */
-    override fun sendTextFx(id: String, text: String, quote: String?, fx: String?): String? =
-        sendTextInternal(id, text, quote, fx, null)
+        sendTextInternal(id, text, quote, null)
 
     /** ROUND 79 (WS-2): the reply-carrying send — identical staging
-     *  to [sendTextFx], with the quoted message's id on the local, so
+     *  to [sendText], with the quoted message's id on the local, so
      *  it rides the outbox entry and lands in the doc's additive
      *  `replyToId` field (deliverText already writes it; decryptDoc
      *  already reads it). The id is what lets every receiver resolve
-     *  the original message for the quote thumbnail + tap-to-jump. */
-    override fun sendReply(id: String, text: String, quote: String?, fx: String?, replyToId: String?): String? =
-        sendTextInternal(id, text, quote, fx, replyToId)
+     *  the original message for the quote thumbnail + tap-to-jump.
+     *  (ROUND 93: the old effect-carrying sendTextFx is gone with the
+     *  effects themselves — no send from this build attaches `fx`.) */
+    override fun sendReply(id: String, text: String, quote: String?, replyToId: String?): String? =
+        sendTextInternal(id, text, quote, replyToId)
 
-    private fun sendTextInternal(id: String, text: String, quote: String?, fx: String?, replyToId: String?): String? {
+    private fun sendTextInternal(id: String, text: String, quote: String?, replyToId: String?): String? {
         val th = AppState.thread(id) ?: return null
         val local = TikuMessage(
             id = newLocalId(), senderUid = uid, kind = MsgKind.TEXT, text = text,
             time = fmtTime(System.currentTimeMillis()), me = true, replyQuote = quote,
             replyToId = replyToId,
             tsMs = System.currentTimeMillis(), status = SendStatus.SENDING,
-            fx = fx?.takeIf { it in MESSAGE_FX_KINDS },
         )
         // ROUND 78 (WS-3): persist the pending send BEFORE any async
         // hop — from here the message can survive process death and
@@ -3169,7 +3162,6 @@ object FirebaseEngine : ChatRepo {
             OutboxStore.PendingSend(
                 msgId = local.id, chatId = id, kind = "text", tsMs = local.tsMs,
                 text = text, replyQuote = quote, replyToId = local.replyToId,
-                fx = local.fx,
             ),
         )
         outboxInFlight += local.id
@@ -3185,7 +3177,7 @@ object FirebaseEngine : ChatRepo {
     /** ROUND 37: the AI (Tika) text send — the asking client posts
      *  Gemini's answer as its own encrypted message with the additive
      *  `ai=true` flag (see TikuMessage.ai). Identical optimistic shape
-     *  to sendTextFx — the local carries the flag from the start, the
+     *  to sendText — the local carries the flag from the start, the
      *  echo reads it back 1:1, and a FAILED answer retries through
      *  deliverText with the flag intact. */
     override fun sendTextAi(id: String, text: String) {
@@ -3196,7 +3188,7 @@ object FirebaseEngine : ChatRepo {
             tsMs = System.currentTimeMillis(), status = SendStatus.SENDING,
             ai = true,
         )
-        // ROUND 78 (WS-3): outbox first, like every send (see sendTextFx).
+        // ROUND 78 (WS-3): outbox first, like every send (see sendText).
         OutboxStore.enqueue(
             OutboxStore.PendingSend(
                 msgId = local.id, chatId = id, kind = "text", tsMs = local.tsMs,
@@ -3484,10 +3476,6 @@ object FirebaseEngine : ChatRepo {
                 "deletedFor" to emptyList<String>(), "seenBy" to listOf(uid),
                 "durationMs" to 0, "amps" to emptyList<Int>(), "mediaChunks" to 0,
             )
-            // ROUND 22: the effect rides ONLY when armed — the field
-            // stays ABSENT on plain sends, so old builds see a doc shape
-            // identical to every pre-effects message (additive law).
-            local.fx?.let { docData["fx"] = it }
             // ROUND 37: same additive discipline for AI authorship —
             // `ai` is written only on Tika's own messages.
             if (local.ai) docData["ai"] = true
@@ -3994,7 +3982,7 @@ object FirebaseEngine : ChatRepo {
             "text" -> base.copy(
                 kind = MsgKind.TEXT, text = e.text,
                 replyQuote = e.replyQuote, replyToId = e.replyToId,
-                fx = e.fx?.takeIf { it in MESSAGE_FX_KINDS }, ai = e.ai,
+                ai = e.ai,
             )
             // ROUND 79 (WS-1): a media entry whose payload file is
             // GONE (OS purged the cache, or a photo's staging write
@@ -5420,7 +5408,7 @@ object FirebaseEngine : ChatRepo {
             replyQuote = "Whisper: $noteText", replyToId = "__note__",
             tsMs = System.currentTimeMillis(), status = SendStatus.SENDING,
         )
-        // ROUND 78 (WS-3): outbox first, like every send (see sendTextFx).
+        // ROUND 78 (WS-3): outbox first, like every send (see sendText).
         OutboxStore.enqueue(
             OutboxStore.PendingSend(
                 msgId = local.id, chatId = id, kind = "text", tsMs = local.tsMs,
