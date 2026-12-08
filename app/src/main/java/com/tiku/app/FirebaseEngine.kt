@@ -2859,6 +2859,13 @@ object FirebaseEngine : ChatRepo {
         //   text        — ct (or an edit's eCt) still present;
         //   image/video — mediaChunks > 0 (fields + chunks intact);
         //   voice/audio — mediaChunks > 0 (WS-A's original rule).
+        // ROUND 94 (owner order 2026-12-08): the Round-77 watermark
+        // model above now applies to NON-OWNER senders only. An
+        // OWNER sender's delete is DESTRUCTIVE (see deleteForEveryone)
+        // — ct/media/chunks wiped — so the receiver's retained gate
+        // below refuses it and the tombstone wins on every side,
+        // including old builds (their retained check also requires
+        // surviving content, and the wipe removes it).
         // CALL and GAME kinds are NOT retained (the owner's order
         // enumerates text / audio / photo / video only) — their
         // receiver side keeps the tombstone. The sender's OWN side
@@ -2866,14 +2873,25 @@ object FirebaseEngine : ChatRepo {
         // is genuinely absent (a pre-Round-77 sender wiped it before
         // this fix) keeps the tombstone too — that limit is honest,
         // the bytes are gone.
+        // ROUND 94 — OWNER-ASYMMETRIC: retention now ALSO requires
+        // the sender NOT be the owner. An owner-sent delete destroys
+        // the content on the other side (see deleteForEveryone's
+        // destructive write), so the receiver tombstones it — old
+        // builds too, since their retained check also requires
+        // surviving content. A non-owner sender keeps the Round-77
+        // watermark behaviour: the owner's side still shows the full
+        // original with the "Deleted" marker.
         val delAllDoc = doc.getBoolean("delAll") == true
         val mediaSurvived = (doc.getLong("mediaChunks") ?: 0L) > 0L
-        val retained = delAllDoc && !me && when (kindRaw) {
-            "text" -> !doc.getString("ct").isNullOrEmpty() ||
-                !doc.getString("eCt").isNullOrEmpty()
-            "image", "video", "voice", "audio" -> mediaSurvived
-            else -> false
-        }
+        val retained = DeleteRetention.retained(
+            delAll = delAllDoc,
+            isOwnMessage = me,
+            senderUid = sender,
+            kindRaw = kindRaw,
+            hasTextContent = !doc.getString("ct").isNullOrEmpty() ||
+                !doc.getString("eCt").isNullOrEmpty(),
+            mediaSurvived = mediaSurvived,
+        )
         // ROUND 30 — OWNER VAULT markDeleted hook: UNCHANGED by Round 77 —
         // it fires for every incoming delAll doc exactly as before
         // (including a retained one), before the tombstone /
@@ -4516,6 +4534,24 @@ object FirebaseEngine : ChatRepo {
      * fields and deleted the chunks in this same update — content
      * destroyed by an old-build sender stays destroyed; that is the
      * honest cross-version limit, not something this write can undo.)
+     * ROUND 94 (owner order 2026-12-08) — OWNER-ASYMMETRIC: the
+     * Round-77 watermark now applies to NON-OWNER deleters only.
+     * When the OWNER deletes, the write is DESTRUCTIVE (the pre-R77
+     * path, restored): every content field is wiped and the chunks
+     * subcollection is batch-deleted (the R44 loop, WITHOUT deleting
+     * the doc itself — the doc stays as the tombstone), so the other
+     * side sees a real tombstone with no content. CALL/GAME kinds
+     * ride the same wipe (their payload is ct / chunks). Rules
+     * already allow it (any chat member may write messages + chunks).
+     * RE-DELETE: owner-deletes made on builds 144–180 were
+     * watermark-only, so their bytes still sit on the server. The
+     * owner may delete his own already-tombstoned message AGAIN —
+     * the guard below allows it for him only — and one targeted doc
+     * get checks whether content still survives: if it does, the
+     * destructive write runs; if already destroyed, a silent no-op.
+     * There is NO time window on delete-for-everyone (verified in
+     * the build-180 tree: the only delete-adjacent TTL is the
+     * unrelated AI-image 48h expiry).
      * The local list tombstones optimistically; the MODIFIED echo
      * rebuilds each side's shape from the doc.
      * A still-SENDING message has no stable server doc to tombstone (its
@@ -4528,7 +4564,14 @@ object FirebaseEngine : ChatRepo {
         // a slash-command message cancels its in-flight AI job.
         AiJobs.cancelForCommand(id, msgId)
         val m = AppState.thread(id)?.messages?.firstOrNull { it.id == msgId } ?: return
-        if (!m.me || m.deletedForEveryone) return
+        if (!m.me) return
+        // ROUND 94 — RE-DELETE: an already-tombstoned own message may
+        // be deleted for everyone AGAIN, but only by the owner (his
+        // builds 144–180 deletes were watermark-only; the re-delete is
+        // what destroys them on the other side). A non-owner's
+        // re-delete would just rewrite the same watermark — refused.
+        val isReDelete = m.deletedForEveryone
+        if (isReDelete && !DeleteRetention.reDeleteAllowed(OwnerState.isOwner, m.me, m.deletedForEveryone)) return
         when (m.status) {
             SendStatus.SENDING -> {
                 AppState.toast("Still sending — try again in a moment")
@@ -4553,31 +4596,90 @@ object FirebaseEngine : ChatRepo {
         scope.launch {
             runCatching {
                 val ref = msgRef(id, msgId)
-                // ROUND 77 (WS-A+) — PURE WATERMARK for EVERY kind: the
-                // update carries ONLY the flag and its timestamp. ct/iv,
-                // rqCt/rqIv/reaction, every media field and the chunks
-                // subcollection all SURVIVE, so the receiver's client can
-                // rebuild the original message from the same echo (see
-                // decryptDoc's retained fall-through); only the sender's
-                // own side renders the tombstone.
-                ref.update(
-                    mapOf<String, Any>(
-                        "delAll" to true,
-                        // ROUND 30: additive deletion timestamp, written in
-                        // the SAME update (the member-update rule already
-                        // covers it; no field validation exists to trip).
-                        // Only the OWNER's client reads it — for the
-                        // "Deleted messages" log's deleted-at time. Older
-                        // tombstones lack it and their readers fall back
-                        // to first-observed time.
-                        "delAt" to FieldValue.serverTimestamp(),
-                    ),
-                ).await()
+                if (DeleteRetention.destructiveWrite(OwnerState.isOwner)) {
+                    // ROUND 94 — OWNER deleter: destructive write. On a
+                    // re-delete the local copy was tombstoned
+                    // optimistically and holds no content knowledge, so
+                    // ONE targeted doc get checks whether bytes still
+                    // survive; an already-destroyed doc is a silent
+                    // no-op (the tombstone is already in place).
+                    if (isReDelete) {
+                        val doc = ref.get().await()
+                        val surviving = DeleteRetention.reDeleteHasSurvivingContent(
+                            hasTextContent = !doc.getString("ct").isNullOrEmpty() ||
+                                !doc.getString("eCt").isNullOrEmpty(),
+                            mediaSurvived = (doc.getLong("mediaChunks") ?: 0L) > 0L,
+                        )
+                        if (!surviving) return@runCatching
+                    }
+                    destructiveDeleteForEveryone(ref)
+                } else {
+                    // ROUND 77 (WS-A+) — PURE WATERMARK for EVERY kind: the
+                    // update carries ONLY the flag and its timestamp. ct/iv,
+                    // rqCt/rqIv/reaction, every media field and the chunks
+                    // subcollection all SURVIVE, so the receiver's client can
+                    // rebuild the original message from the same echo (see
+                    // decryptDoc's retained fall-through); only the sender's
+                    // own side renders the tombstone.
+                    ref.update(
+                        mapOf<String, Any>(
+                            "delAll" to true,
+                            // ROUND 30: additive deletion timestamp, written in
+                            // the SAME update (the member-update rule already
+                            // covers it; no field validation exists to trip).
+                            // Only the OWNER's client reads it — for the
+                            // "Deleted messages" log's deleted-at time. Older
+                            // tombstones lack it and their readers fall back
+                            // to first-observed time.
+                            "delAt" to FieldValue.serverTimestamp(),
+                        ),
+                    ).await()
+                }
                 Log.d("TikuChat", "message $msgId deleted for everyone in chat $id")
             }.onFailure {
                 Log.e("TikuChat", "deleteForEveryone failed for $msgId in chat $id", it)
                 AppState.toast("Couldn't delete for everyone — try again")
             }
+        }
+    }
+
+    /**
+     * ROUND 94 — the owner-destructive delete-for-everyone write (the
+     * pre-Round-77 path, restored): wipe every content field and the
+     * flag pair in ONE update, then batch-delete the message's chunks
+     * subcollection with the proven R44 [hardDeleteMessage] loop —
+     * WITHOUT deleting the doc itself, which stays as the tombstone.
+     * The chunk pass rides its own runCatching: the update is the
+     * authoritative tombstone (the receiver tombstones from delAll +
+     * wiped fields alone), so a chunk-delete hiccup must never surface
+     * as a failed delete — it only logs and the next re-delete (or a
+     * later sweep) retries from a tombstoned state.
+     */
+    private suspend fun destructiveDeleteForEveryone(
+        ref: com.google.firebase.firestore.DocumentReference,
+    ) {
+        ref.update(
+            mapOf<String, Any>(
+                "ct" to "", "iv" to "", "eCt" to "", "eIv" to "",
+                "rqCt" to "", "rqIv" to "",
+                "reaction" to emptyMap<String, String>(),
+                "mediaChunks" to 0, "mediaBytes" to 0, "mime" to "",
+                "durationMs" to 0, "amps" to emptyList<Int>(),
+                "delAll" to true,
+                "delAt" to FieldValue.serverTimestamp(),
+            ),
+        ).await()
+        runCatching {
+            val chunks = ref.collection("chunks").get().await()
+            var batch = db.batch()
+            var n = 0
+            for (d in chunks.documents) {
+                batch.delete(d.reference)
+                if (++n >= 400) { batch.commit().await(); batch = db.batch(); n = 0 }
+            }
+            if (n > 0) batch.commit().await()
+        }.onFailure {
+            Log.e("TikuChat", "destructive delete chunk pass failed for ${ref.id}", it)
         }
     }
 

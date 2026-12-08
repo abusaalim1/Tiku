@@ -5399,6 +5399,22 @@ private fun RdChatContent(thread: ChatThread) {
                             }) {
                                 Icon(Icons.Filled.Delete, null, tint = RdDanger, modifier = Modifier.size(22.dp))
                             }
+                            // ROUND 94 — RE-DELETE: MY OWN tombstoned
+                            // message (a build 144–180 watermark-only
+                            // delete) can be deleted for everyone AGAIN
+                            // — this time the owner's destructive write
+                            // runs and the other side's copy is really
+                            // destroyed. Offered only to the owner, only
+                            // for his own tombstones (a partner's
+                            // tombstone is not mine to re-delete).
+                            if (mm.me && mm.deletedForEveryone && OwnerState.isOwner) {
+                                RdDivider1()
+                                RdMenuItem("Delete for everyone", danger = true, onClick = {
+                                    AppState.repo.deleteForEveryone(threadId, mm.id); menuMsg = null
+                                }) {
+                                    Icon(Icons.Filled.Delete, null, tint = RdDanger, modifier = Modifier.size(22.dp))
+                                }
+                            }
                           } else {
                             // ROUND 79 (WS-6): Edit's applicability,
                             // hoisted — the owner's position swap

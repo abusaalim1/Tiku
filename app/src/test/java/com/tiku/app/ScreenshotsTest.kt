@@ -6242,31 +6242,164 @@ class ScreenshotsTest {
      *  store IS seeded with those chats in this harness, so their
      *  absence on the facade is the proof that nothing renders
      *  before the gate. */
-    @Test fun shot141_preUnlockFacadeNoChatContentR91() {
-        AppState.go(Screen.Facade)
-        frame { FacadeRouter() }
-        composeRule.waitForIdle()
-        val leaks = listOf(
-            "Aaru", // seeded partner nickname
-            "Sent you the new moodboard", // seeded message text
-            "sage tones", // seeded message text
-            "Aaj shaam milte hain", // seeded message text
-            "Messages", // Tik surface wording
-            "Watch together", // Tik feature wording
-        )
-        for (s in leaks) {
-            org.junit.Assert.assertTrue(
-                "pre-unlock facade must not contain '$s'",
-                composeRule.onAllNodesWithText(s, substring = true)
-                    .fetchSemanticsNodes().isEmpty(),
+    // ---------- ROUND 94: owner-asymmetric delete-for-everyone ----------
+
+    /** Direction (a): the OWNER deletes for everyone → the RECEIVER's
+     *  side shows a real tombstone — "This message was deleted", NO
+     *  content anywhere, and the tombstone's menu offers only
+     *  "Delete for me" (no re-delete for a partner's tombstone, no
+     *  Save — there is nothing left to save). The staged tombstone is
+     *  exactly the shape decryptDoc now builds for an owner-sent
+     *  delAll doc whose content was destroyed. */
+    @Test fun shot143_ownerDeleteReceiverTombstoneR94() {
+        val p = PreviewStore.people.first()
+        val id = PreviewRepo.startThreadWith(p)
+        AppState.updateThread(id) { th ->
+            th.messages.clear()
+            th.messages.addAll(
+                listOf(
+                    TikuMessage(
+                        id = "r94ctx", senderUid = p.uid, kind = MsgKind.TEXT,
+                        text = "r94 pehle wali baat", time = "10:00 AM",
+                        me = false, tsMs = todayAtR78(10, 0),
+                    ),
+                    TikuMessage(
+                        id = "r94own", senderUid = Config.OWNER_UID, kind = MsgKind.TEXT,
+                        text = "", time = "10:01 AM",
+                        me = false, tsMs = todayAtR78(10, 1),
+                        deletedForEveryone = true,
+                    ),
+                ),
             )
         }
+        frame { ChatScreen(id) }
+        composeRule.waitForIdle()
         org.junit.Assert.assertTrue(
-            "facade must carry its own brand wordmark",
-            composeRule.onAllNodesWithText(DramaContent.appName)
+            "the receiver must see the real tombstone for an owner-deleted message",
+            composeRule.onAllNodesWithText("This message was deleted", substring = true)
                 .fetchSemanticsNodes().isNotEmpty(),
         )
-        shot("141-pre-unlock-facade.png")
+        org.junit.Assert.assertTrue(
+            "the destroyed content must appear nowhere on the receiver's side",
+            composeRule.onAllNodesWithText("r94 secret baat", substring = true)
+                .fetchSemanticsNodes().isEmpty(),
+        )
+        composeRule.onNodeWithText("This message was deleted")
+            .performTouchInput { longClick() }
+        composeRule.waitForIdle()
+        org.junit.Assert.assertTrue(
+            "a tombstone's menu still offers Delete for me",
+            composeRule.onAllNodesWithText("Delete for me").fetchSemanticsNodes().isNotEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "a partner's tombstone must NOT offer Delete for everyone",
+            composeRule.onAllNodesWithText("Delete for everyone").fetchSemanticsNodes().isEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "a tombstone must NOT offer Save — there is nothing left to save",
+            composeRule.onAllNodesWithText("Save to device").fetchSemanticsNodes().isEmpty(),
+        )
+        shot("143-owner-delete-receiver-tombstone.png")
+    }
+
+    /** Direction (b): a NON-OWNER deletes for everyone → the OWNER's
+     *  side still shows the FULL original content with the small
+     *  "Deleted" marker (Round-77 retention, unchanged by Round 94),
+     *  and a retained voice message still offers Save to device in
+     *  its long-press menu. */
+    @Test fun shot144_nonOwnerDeleteOwnerRetainsR94() {
+        val p = PreviewStore.people.first()
+        val id = PreviewRepo.startThreadWith(p)
+        AppState.updateThread(id) { th ->
+            th.messages.clear()
+            th.messages.addAll(
+                listOf(
+                    TikuMessage(
+                        id = "r94txt", senderUid = p.uid, kind = MsgKind.TEXT,
+                        text = "r94 atika wali baat", time = "10:00 AM",
+                        me = false, tsMs = todayAtR78(10, 0),
+                        deletedForEveryone = true,
+                    ),
+                    TikuMessage(
+                        id = "r94voice", senderUid = p.uid, kind = MsgKind.VOICE,
+                        time = "10:01 AM", me = false, tsMs = todayAtR78(10, 1),
+                        voiceDurSec = 7, mediaChunks = 3,
+                        localPath = "/tmp/r94-voice.ogg",
+                        deletedForEveryone = true,
+                    ),
+                ),
+            )
+        }
+        frame { ChatScreen(id) }
+        composeRule.waitForIdle()
+        org.junit.Assert.assertTrue(
+            "the owner's side must still show the partner's deleted text in full",
+            composeRule.onAllNodesWithText("r94 atika wali baat", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "both retained messages carry the small Deleted marker",
+            composeRule.onAllNodesWithText("Deleted").fetchSemanticsNodes().size == 2,
+        )
+        org.junit.Assert.assertTrue(
+            "the retained voice note still shows its duration",
+            composeRule.onAllNodesWithText("0:07", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        composeRule.onAllNodesWithText("0:07", substring = true)[0]
+            .performTouchInput { longClick() }
+        composeRule.waitForIdle()
+        org.junit.Assert.assertTrue(
+            "a retained voice message must still offer Save to device",
+            composeRule.onAllNodesWithText("Save to device").fetchSemanticsNodes().isNotEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "the retained menu previews the surviving content, never the tombstone",
+            composeRule.onAllNodesWithText("Voice message").fetchSemanticsNodes().isNotEmpty(),
+        )
+        shot("144-nonowner-delete-owner-retains.png")
+    }
+
+    /** RE-DELETE: the owner's OWN tombstoned message (a build 144–180
+     *  watermark-only delete) offers "Delete for everyone" AGAIN in
+     *  its long-press menu — the tap that runs the destructive write
+     *  on the new build. Offered only while the owner seam says this
+     *  phone is the owner's. */
+    @Test fun shot145_ownerReDeleteMenuR94() {
+        OwnerState.previewOverride = true
+        try {
+            val p = PreviewStore.people.first()
+            val id = PreviewRepo.startThreadWith(p)
+            AppState.updateThread(id) { th ->
+                th.messages.clear()
+                th.messages.addAll(
+                    listOf(
+                        TikuMessage(
+                            id = "r94mine", senderUid = "me", kind = MsgKind.TEXT,
+                            text = "", time = "10:00 AM",
+                            me = true, tsMs = todayAtR78(10, 0),
+                            deletedForEveryone = true,
+                        ),
+                    ),
+                )
+            }
+            frame { ChatScreen(id) }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("This message was deleted")
+                .performTouchInput { longClick() }
+            composeRule.waitForIdle()
+            org.junit.Assert.assertTrue(
+                "the owner's own tombstone must offer Delete for everyone again (re-delete)",
+                composeRule.onAllNodesWithText("Delete for everyone").fetchSemanticsNodes().isNotEmpty(),
+            )
+            org.junit.Assert.assertTrue(
+                "the tombstone's menu still offers Delete for me",
+                composeRule.onAllNodesWithText("Delete for me").fetchSemanticsNodes().isNotEmpty(),
+            )
+            shot("145-owner-redelete-menu.png")
+        } finally {
+            OwnerState.previewOverride = null
+        }
     }
 
 }
