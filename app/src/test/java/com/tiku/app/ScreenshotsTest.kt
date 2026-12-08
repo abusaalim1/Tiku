@@ -6264,7 +6264,7 @@ class ScreenshotsTest {
                         me = false, tsMs = todayAtR78(10, 0),
                     ),
                     TikuMessage(
-                        id = "r94own", senderUid = Config.OWNER_UID, kind = MsgKind.TEXT,
+                        id = "r94own", senderUid = com.tiku.app.Config.OWNER_UID, kind = MsgKind.TEXT,
                         text = "", time = "10:01 AM",
                         me = false, tsMs = todayAtR78(10, 1),
                         deletedForEveryone = true,
