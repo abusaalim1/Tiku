@@ -759,7 +759,12 @@ fun FloatingCallWindow() {
     // Requests pane, Moments) this window is. Reading AppState here
     // subscribes the window to navigation, so the hand-over between
     // the two is a recomposition, never a double render.
-    if (AppState.screen is Screen.Home && AppState.tikDestination in 0..3) return
+    // ROUND 96: a Settings subpage hides the NavPill (+ CallPill)
+    // column, so the hand-over follows it — this window is the
+    // minimized affordance there too, never neither.
+    if (AppState.screen is Screen.Home && AppState.tikDestination in 0..3 &&
+        !AppState.homeSubpageOpen
+    ) return
     val (person, video) = when (val s = callState) {
         is CallUiState.Connected -> s.person to s.video
         is CallUiState.Outgoing -> s.person to s.video

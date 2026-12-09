@@ -62,7 +62,9 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.runtime.collectAsState
@@ -80,6 +82,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -324,8 +327,13 @@ fun HomeScreen() {
         }
 
         // NavPill (+ CallPill) — pane tabs only, never over chat/info/requests.
+        // ROUND 96: also never over a Settings subpage (the shared
+        // AI-chat transcript reader lives there — the pill covered
+        // its last messages, owner screenshot) or the Archived
+        // overlay, whose lists carry only 40 dp of bottom padding.
         AnimatedVisibility(
-            visible = screen is Screen.Home && dest in 0..3,
+            visible = screen is Screen.Home && dest in 0..3 &&
+                !AppState.homeSubpageOpen && !showArchived,
             enter = slideInVertically(tween(480, easing = RdEase)) { it } + fadeIn(),
             exit = slideOutVertically(tween(320, easing = RdEase)) { it } + fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter),
@@ -521,6 +529,11 @@ private fun ArchivedScreen(onBack: () -> Unit) {
     val archived = threads.filter {
         it.archivedForMe && !it.isRequest && !it.hiddenForMe && it.person.uid !in blocked
     }.sortedByDescending { it.pinned }
+    // ROUND 96: same 15 s presence re-evaluation as Messages.
+    var presenceNow by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) { delay(15_000); presenceNow = System.currentTimeMillis() }
+    }
     LazyColumn(
         Modifier.fillMaxSize().background(Color.Black),
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 40.dp),
@@ -533,7 +546,7 @@ private fun ArchivedScreen(onBack: () -> Unit) {
             item { Text("No archived chats", color = Sub, fontSize = 14.sp, fontFamily = PoppinsFamily) }
         }
         itemsIndexed(archived, key = { _, th -> th.id }) { idx, th ->
-            ThreadRow(th, idx, Modifier.animateItem())
+            ThreadRow(th, idx, Modifier.animateItem(), nowMs = presenceNow)
         }
     }
 }
@@ -573,6 +586,14 @@ internal fun MessagesScreen(
     var refreshing by remember { mutableStateOf(false) }
     LaunchedEffect(refreshing) {
         if (refreshing) { delay(4000); refreshing = false }
+    }
+    // ROUND 96 (owner order): the green online dot on list avatars
+    // re-evaluates on the chat header's 15 s tick, so a peer whose
+    // heartbeat goes stale flips offline while the list stays open
+    // (live online=false already arrives via the threads flow).
+    var presenceNow by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) { delay(15_000); presenceNow = System.currentTimeMillis() }
     }
     // ROUND 54 (Part B): warm the companion's local store so its row
     // subtitle shows the last exchange, not the first-run label.
@@ -723,7 +744,7 @@ internal fun MessagesScreen(
             }
         }
         itemsIndexed(visible, key = { _, th -> th.id }) { idx, th ->
-            ThreadRow(th, idx, Modifier.animateItem())
+            ThreadRow(th, idx, Modifier.animateItem(), nowMs = presenceNow)
         }
         }
         }
@@ -772,7 +793,12 @@ object MarkedUnreadStore {
 /** One Messages row (the file's CardRow shape) with the real thread data;
  *  long-press opens the thread actions sheet (Open / Clear / Delete). */
 @Composable
-private fun ThreadRow(th: ChatThread, idx: Int, modifier: Modifier = Modifier) {
+private fun ThreadRow(
+    th: ChatThread,
+    idx: Int,
+    modifier: Modifier = Modifier,
+    nowMs: Long = System.currentTimeMillis(),
+) {
     val src = remember { MutableInteractionSource() }
     val down by src.collectIsPressedAsState()
     val s by animateFloatAsState(if (down) 0.95f else 1f, spring(0.6f, 500f), label = "press")
@@ -798,7 +824,28 @@ private fun ThreadRow(th: ChatThread, idx: Int, modifier: Modifier = Modifier) {
         // a real unread count or a manual mark-as-unread, and never
         // on a muted thread (muted rows stay silent, as always).
         val unreadActive = (th.unread > 0 || markedUnread) && !th.muted
-        Av(th.person, 50)
+        // ROUND 96 (owner order): green online dot on the profile
+        // icon — the EXACT chat-header signal (PresencePolicy:
+        // online flag + hbAt staleness, R95 timing), so the list
+        // and the header can never disagree. Offline = no dot.
+        val personOnline = PresencePolicy.isOnline(
+            th.person.online,
+            PresencePolicy.freshnessMs(th.person),
+            nowMs,
+        )
+        Box {
+            Av(th.person, 50)
+            if (personOnline) {
+                Box(
+                    Modifier.align(Alignment.BottomEnd)
+                        .testTag("online_dot_${th.person.uid}")
+                        .size(14.dp)
+                        .clip(CircleShape)
+                        .background(NkGreen)
+                        .border(2.5.dp, CardC, CircleShape),
+                )
+            }
+        }
         Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
             // ROUND 79 (WS-7): the standard unread treatment — an
             // unread thread's name goes BOLD (read threads keep the
@@ -1078,6 +1125,15 @@ fun SettingsScreen() {
         else -> "Empty"
     }
     BackHandler(enabled = page.isNotEmpty()) { page = "" }
+    // ROUND 96: while any Settings subpage is open, tell the shell
+    // to hide the floating NavPill (see AppState.homeSubpageOpen) —
+    // it covered the shared AI-chat transcript's last messages.
+    // Cleared on dispose so leaving the Settings pane (or locking)
+    // can never strand the pill hidden on the main panes.
+    SideEffect { AppState.homeSubpageOpen = page.isNotEmpty() }
+    DisposableEffect(Unit) {
+        onDispose { AppState.homeSubpageOpen = false }
+    }
     AnimatedContent(
         targetState = page, transitionSpec = RdSubSpec, label = "settings-page",
     ) { pv ->

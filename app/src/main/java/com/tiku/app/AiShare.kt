@@ -263,6 +263,15 @@ object AiShare {
         _people.value = emptyList()
     }
 
+    /** ROUND 96: screenshot-harness seam — seed the owner list +
+     *  one shared copy so the transcript reader can be staged
+     *  headless (the module is otherwise inert without Firestore).
+     *  No production caller; [stop] clears it like any session. */
+    internal fun previewSeed(people: List<Person>, shared: Map<String, SharedCopy>) {
+        _people.value = people
+        _shared.value = shared
+    }
+
     // ================= owner actions =================
 
     /** Load every profile user for the owner's list (the same

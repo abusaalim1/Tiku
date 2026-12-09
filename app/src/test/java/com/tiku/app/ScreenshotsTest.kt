@@ -129,6 +129,7 @@ class ScreenshotsTest {
         UpdateState.available = null
         UpdateDownloader.phase = UpdateDownloader.Phase.Idle
         AppState.homeTab = HomeTab.CHATS
+        AppState.homeSubpageOpen = false // ROUND 96: NavPill suppression flag
         AppState.sheetContent = null
         AppState.toastText = null
         AppState.story = null
@@ -3894,6 +3895,170 @@ class ScreenshotsTest {
             AppState.screen == Screen.TikaBot,
         )
         shot("149-companion-sheet-back-stays.png")
+    }
+
+    @Test fun shot150_sharedAiTranscriptNoNavPill() {
+        // ROUND 96 (owner screenshot): the shared AI-chat transcript
+        // reader lives inside Settings (Screen.Home, dest 3), so the
+        // floating Message/Call/Setting NavPill rendered OVER it and
+        // its last messages could never scroll clear. The pill must
+        // be gone on the subpage and the last entry fully visible.
+        OwnerState.previewOverride = true
+        try {
+            val entries = (1..16).map { i ->
+                AiShare.SharedEntry(
+                    who = if (i % 2 == 0) "user" else "bot",
+                    text = if (i == 16) "R96 last shared line, fully visible"
+                    else "R96 shared line $i with enough words to fill a bubble",
+                )
+            }
+            AiShare.previewSeed(
+                people = listOf(Person(uid = "r96u", name = "Demo", username = "demo_user")),
+                shared = mapOf(
+                    "r96u" to AiShare.SharedCopy(
+                        uid = "r96u", username = "demo_user",
+                        sharedMs = 1_700_000_000_000L, entries = entries,
+                    ),
+                ),
+            )
+            AppState.go(Screen.Home)
+            AppState.goTik(3)
+            frame { HomeScreen() }
+            composeRule.waitForIdle()
+            org.junit.Assert.assertTrue(
+                "Settings main must still carry the NavPill",
+                composeRule.onAllNodesWithText("Setting").fetchSemanticsNodes().isNotEmpty(),
+            )
+            composeRule.onAllNodesWithText("AI chats")[0].performClick()
+            composeRule.mainClock.advanceTimeBy(1200)
+            composeRule.waitForIdle()
+            org.junit.Assert.assertTrue(
+                "NavPill must hide on the AI chats subpage",
+                composeRule.onAllNodesWithText("Setting").fetchSemanticsNodes().isEmpty(),
+            )
+            composeRule.onAllNodesWithText("@demo_user")[0].performClick()
+            composeRule.mainClock.advanceTimeBy(1200)
+            composeRule.waitForIdle()
+            composeRule.onNode(hasScrollAction())
+                .performScrollToNode(hasText("R96 last shared line, fully visible"))
+            composeRule.waitForIdle()
+            val last = composeRule
+                .onAllNodesWithText("R96 last shared line, fully visible")
+                .fetchSemanticsNodes()
+            org.junit.Assert.assertTrue("last shared entry must compose", last.isNotEmpty())
+            val root = composeRule.onRoot().fetchSemanticsNode().boundsInRoot
+            org.junit.Assert.assertTrue(
+                "last shared entry must sit fully above the screen bottom",
+                last.first().boundsInRoot.bottom <= root.bottom,
+            )
+            for (label in listOf("Message", "Call", "Setting")) {
+                org.junit.Assert.assertTrue(
+                    "NavPill label '$label' must not overlay the transcript",
+                    composeRule.onAllNodesWithText(label).fetchSemanticsNodes().isEmpty(),
+                )
+            }
+            shot("150-shared-ai-transcript-no-navpill.png")
+        } finally {
+            AiShare.stop()
+            OwnerState.previewOverride = null
+            AppState.homeSubpageOpen = false
+        }
+    }
+
+    @Test fun shot151_companionComposerVisibleNoNavPill() {
+        // ROUND 96 companion leg: the real Tika chat keeps its
+        // composer and last message fully visible, no nav pill.
+        TikaBotStore.ensureLoaded()
+        if (TikaBotStore.gender.value == null) TikaBotStore.chooseGender("male", "Boy")
+        if (TikaBotStore.role.value == null) TikaBotStore.chooseRole("friend", "Just a friend")
+        val base = TikaBotStore.messages.value.size
+        try {
+            repeat(8) { i ->
+                TikaBotStore.appendBot("R96 companion line ${i + 1} with enough words to fill a bubble")
+                TikaBotStore.appendUser("R96 companion reply ${i + 1}")
+            }
+            TikaBotStore.appendBot("R96 companion last line")
+            AppState.go(Screen.TikaBot)
+            frame { TikaBotScreen() }
+            composeRule.mainClock.advanceTimeBy(1500)
+            composeRule.waitForIdle()
+            org.junit.Assert.assertTrue(
+                "companion composer must be visible",
+                composeRule.onAllNodesWithText("Message…").fetchSemanticsNodes().isNotEmpty(),
+            )
+            val composer = composeRule.onAllNodesWithText("Message…")
+                .fetchSemanticsNodes().first().boundsInRoot
+            val last = composeRule.onAllNodesWithText("R96 companion last line")
+                .fetchSemanticsNodes()
+            org.junit.Assert.assertTrue("last companion message must compose", last.isNotEmpty())
+            org.junit.Assert.assertTrue(
+                "last companion message must sit fully above the composer",
+                last.first().boundsInRoot.bottom <= composer.top,
+            )
+            for (label in listOf("Call", "Setting")) {
+                org.junit.Assert.assertTrue(
+                    "NavPill label '$label' must not overlay the companion chat",
+                    composeRule.onAllNodesWithText(label).fetchSemanticsNodes().isEmpty(),
+                )
+            }
+            shot("151-companion-composer-visible.png")
+        } finally {
+            while (TikaBotStore.messages.value.size > base) {
+                TikaBotStore.deleteMessage(TikaBotStore.messages.value.lastIndex)
+            }
+        }
+    }
+
+    @Test fun shot152_normalChatComposerVisibleNoNavPill() {
+        // ROUND 96 normal-chat leg: same guarantee in a 1:1 chat.
+        val th = AppState.threads.value.first()
+        AppState.go(Screen.Chat(th.id))
+        frame { ChatScreen(th.id) }
+        composeRule.waitForIdle()
+        org.junit.Assert.assertTrue(
+            "normal chat composer must be visible",
+            composeRule.onAllNodesWithText("Message…").fetchSemanticsNodes().isNotEmpty(),
+        )
+        for (label in listOf("Call", "Setting")) {
+            org.junit.Assert.assertTrue(
+                "NavPill label '$label' must not overlay the normal chat",
+                composeRule.onAllNodesWithText(label).fetchSemanticsNodes().isEmpty(),
+            )
+        }
+        shot("152-normal-chat-composer-visible.png")
+    }
+
+    @Test fun shot153_messagesListOnlineDot() {
+        // ROUND 96 (owner order): green online dot on the profile
+        // icon in Messages-list rows — same PresencePolicy signal
+        // as the chat header. One online row, the rest offline.
+        val now = System.currentTimeMillis()
+        AppState.threads.value = AppState.threads.value.mapIndexed { i, th ->
+            th.copy(
+                person = th.person.copy(
+                    online = i == 0,
+                    hbAtMs = if (i == 0) now else 0L,
+                    lastSeenMs = if (i == 0) now else now - 3_600_000L,
+                ),
+            )
+        }
+        AppState.go(Screen.Home)
+        AppState.goTik(0)
+        frame { HomeScreen() }
+        composeRule.waitForIdle()
+        val onlineUid = AppState.threads.value[0].person.uid
+        val offlineUid = AppState.threads.value[1].person.uid
+        org.junit.Assert.assertTrue(
+            "online row must carry the green dot",
+            composeRule.onAllNodesWithTag("online_dot_$onlineUid")
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "offline row must carry no dot",
+            composeRule.onAllNodesWithTag("online_dot_$offlineUid")
+                .fetchSemanticsNodes().isEmpty(),
+        )
+        shot("153-messages-list-online-dot.png")
     }
 
     @Test fun shot89_homeUpdateBanner() {

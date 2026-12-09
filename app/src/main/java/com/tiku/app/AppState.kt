@@ -109,6 +109,17 @@ object AppState {
      *  feature is removed; the number is NOT reused (stored/deep-linked
      *  2s land on Messages via HomeScreen's else branch). */
     var tikDestination by mutableStateOf(0)
+
+    /** ROUND 96 (owner screenshot): true while a Settings subpage
+     *  (AI chats and its shared-transcript reader included) is open
+     *  inside Screen.Home. HomeScreen hides the floating NavPill
+     *  while this is set — the pill is pane-tab chrome, and over a
+     *  subpage it covered the last lines of the shared AI chat with
+     *  no way to scroll them clear (the transcript's bottom padding
+     *  is only 40 dp, the pill's footprint ~100 dp). SettingsScreen
+     *  owns the flag: set from its page state, cleared on dispose. */
+    var homeSubpageOpen by mutableStateOf(false)
+
     fun goTik(dest: Int) {
         tikDestination = dest
         homeTab = when (dest) {
