@@ -4115,6 +4115,8 @@ class ScreenshotsTest {
     // long-press menu must offer Save to device.
 
     private fun stageRetainedVoiceR77(): String {
+        // ROUND 95: retention renders on the OWNER's phone only.
+        OwnerState.previewOverride = true
         val p = PreviewStore.people.first()
         val id = PreviewRepo.startThreadWith(p)
         AppState.updateThread(id) { it.messages.clear() }
@@ -4398,6 +4400,7 @@ class ScreenshotsTest {
     // "Deleted" note under it.
 
     @Test fun shot95_chatDeletedTextRetainedBubble() {
+        OwnerState.previewOverride = true // ROUND 95 owner-only retention
         val p = PreviewStore.people.first()
         val id = PreviewRepo.startThreadWith(p)
         AppState.updateThread(id) { it.messages.clear() }
@@ -4427,6 +4430,7 @@ class ScreenshotsTest {
     }
 
     @Test fun shot96_chatDeletedPhotoRetainedImage() {
+        OwnerState.previewOverride = true // ROUND 95 owner-only retention
         val p = PreviewStore.people.first()
         val id = PreviewRepo.startThreadWith(p)
         AppState.updateThread(id) { it.messages.clear() }
@@ -5744,9 +5748,9 @@ class ScreenshotsTest {
         org.junit.Assert.assertTrue(VideoTimerPolicy.shouldAutoStop(45, 30))
         org.junit.Assert.assertFalse(VideoTimerPolicy.shouldAutoStop(9999, null))
         org.junit.Assert.assertEquals(45, VideoTimerPolicy.sanitizeCustom("45"))
-        org.junit.Assert.assertEquals(3600, VideoTimerPolicy.sanitizeCustom("3600"))
+        org.junit.Assert.assertEquals(300, VideoTimerPolicy.sanitizeCustom("300")) // ROUND 95 cap
         org.junit.Assert.assertNull(VideoTimerPolicy.sanitizeCustom("3"))
-        org.junit.Assert.assertNull(VideoTimerPolicy.sanitizeCustom("3601"))
+        org.junit.Assert.assertNull(VideoTimerPolicy.sanitizeCustom("301"))
         org.junit.Assert.assertNull(VideoTimerPolicy.sanitizeCustom("abc"))
         org.junit.Assert.assertNull(VideoTimerPolicy.sanitizeCustom(""))
         org.junit.Assert.assertEquals("0:07", VideoTimerPolicy.formatClock(7))
