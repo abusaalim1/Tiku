@@ -44,7 +44,7 @@ class DeleteRetentionR94Test {
             assertFalse(
                 "an owner-sent $kind delete must tombstone on the receiver, never retain",
                 DeleteRetention.retained(
-                    delAll = true, isOwnMessage = false, senderUid = owner,
+                    delAll = true, isOwnMessage = false, senderUid = owner, receiverIsOwner = true,
                     kindRaw = kind, hasTextContent = true, mediaSurvived = true,
                 ),
             )
@@ -56,7 +56,7 @@ class DeleteRetentionR94Test {
         assertTrue(
             "a partner's deleted text still shows on the owner's side",
             DeleteRetention.retained(
-                delAll = true, isOwnMessage = false, senderUid = atikaLike,
+                delAll = true, isOwnMessage = false, senderUid = atikaLike, receiverIsOwner = true,
                 kindRaw = "text", hasTextContent = true, mediaSurvived = false,
             ),
         )
@@ -66,7 +66,7 @@ class DeleteRetentionR94Test {
             assertTrue(
                 "a partner's deleted $kind still shows on the owner's side",
                 DeleteRetention.retained(
-                    delAll = true, isOwnMessage = false, senderUid = atikaLike,
+                    delAll = true, isOwnMessage = false, senderUid = atikaLike, receiverIsOwner = true,
                     kindRaw = kind, hasTextContent = false, mediaSurvived = true,
                 ),
             )
@@ -79,7 +79,7 @@ class DeleteRetentionR94Test {
             assertFalse(
                 "a $kind delete keeps the tombstone even from a non-owner sender",
                 DeleteRetention.retained(
-                    delAll = true, isOwnMessage = false, senderUid = atikaLike,
+                    delAll = true, isOwnMessage = false, senderUid = atikaLike, receiverIsOwner = true,
                     kindRaw = kind, hasTextContent = true, mediaSurvived = true,
                 ),
             )
@@ -91,36 +91,43 @@ class DeleteRetentionR94Test {
         assertFalse(
             "the sender's own side always keeps the tombstone",
             DeleteRetention.retained(
-                delAll = true, isOwnMessage = true, senderUid = atikaLike,
+                delAll = true, isOwnMessage = true, senderUid = atikaLike, receiverIsOwner = true,
                 kindRaw = "text", hasTextContent = true, mediaSurvived = false,
             ),
         )
         assertFalse(
             "a doc without the delAll flag never counts as retained",
             DeleteRetention.retained(
-                delAll = false, isOwnMessage = false, senderUid = atikaLike,
+                delAll = false, isOwnMessage = false, senderUid = atikaLike, receiverIsOwner = true,
                 kindRaw = "text", hasTextContent = true, mediaSurvived = false,
             ),
         )
         assertFalse(
             "a text delete with no surviving ciphertext keeps the tombstone",
             DeleteRetention.retained(
-                delAll = true, isOwnMessage = false, senderUid = atikaLike,
+                delAll = true, isOwnMessage = false, senderUid = atikaLike, receiverIsOwner = true,
                 kindRaw = "text", hasTextContent = false, mediaSurvived = false,
             ),
         )
         assertFalse(
             "a media delete with no surviving chunks keeps the tombstone",
             DeleteRetention.retained(
-                delAll = true, isOwnMessage = false, senderUid = atikaLike,
+                delAll = true, isOwnMessage = false, senderUid = atikaLike, receiverIsOwner = true,
                 kindRaw = "image", hasTextContent = false, mediaSurvived = false,
             ),
         )
         assertFalse(
             "an unknown kind never retains",
             DeleteRetention.retained(
-                delAll = true, isOwnMessage = false, senderUid = atikaLike,
+                delAll = true, isOwnMessage = false, senderUid = atikaLike, receiverIsOwner = true,
                 kindRaw = "sticker", hasTextContent = true, mediaSurvived = true,
+            ),
+        )
+        assertFalse(
+            "ROUND 95: a non-owner receiver never retains a non-owner delete",
+            DeleteRetention.retained(
+                delAll = true, isOwnMessage = false, senderUid = atikaLike, receiverIsOwner = false,
+                kindRaw = "text", hasTextContent = true, mediaSurvived = false,
             ),
         )
     }

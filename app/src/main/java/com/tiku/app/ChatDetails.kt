@@ -93,6 +93,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
@@ -488,7 +489,12 @@ private fun RdIInfoMain(thread: ChatThread, muted: Boolean, onSub: (String) -> U
     val ctx = LocalContext.current
     val person = thread.person
     val starred = thread.messages.filter { it.starredByMe && !it.deletedForMe && !it.deletedForEveryone }
-    val images = thread.messages.filter { it.kind == MsgKind.IMAGE && !it.deletedForMe }
+    // ROUND 95: shared media excludes delete-for-everyone tombstones
+    // and incoming view-once photos (they must not resurface here).
+    val images = thread.messages.filter {
+        it.kind == MsgKind.IMAGE && !it.deletedForMe && !it.deletedForEveryone &&
+            !(it.vo != null && !it.me)
+    }
     val days = if (thread.createdAtMs > 0) {
         ((System.currentTimeMillis() - thread.createdAtMs) / 86_400_000L).toInt()
     } else {
@@ -665,7 +671,8 @@ private fun RdISearchPage(thread: ChatThread, onBack: () -> Unit) {
         emptyList()
     } else {
         thread.messages.filter {
-            !it.deletedForMe && it.kind == MsgKind.TEXT &&
+            // ROUND 95: tombstones never match search.
+            !it.deletedForMe && !it.deletedForEveryone && it.kind == MsgKind.TEXT &&
                 it.text.contains(q, ignoreCase = true)
         }
     }
@@ -705,6 +712,8 @@ private fun RdICustomizePage(thread: ChatThread, onBack: () -> Unit) {
     val pickLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
+        // ROUND 95: picker returned — clear the external-activity flag.
+        ChatSession.expectExternalActivity = false
         if (uri != null) {
             val picked = runCatching {
                 val raw = ctx.contentResolver.openInputStream(uri)
@@ -745,11 +754,17 @@ private fun RdICustomizePage(thread: ChatThread, onBack: () -> Unit) {
                         modifier = Modifier.padding(horizontal = 10.dp), fontFamily = PoppinsFamily,)
                     Spacer(Modifier.height(12.dp))
                     RdThemeGrid(thread) {
-                        pickLauncher.launch(
-                            PickVisualMediaRequest(
-                                ActivityResultContracts.PickVisualMedia.ImageOnly,
-                            ),
-                        )
+                        // ROUND 95: the gallery picker is an external
+                        // activity — set the flag first or MainActivity
+                        // re-locks mid-pick (cleared in the callback).
+                        ChatSession.expectExternalActivity = true
+                        runCatching {
+                            pickLauncher.launch(
+                                PickVisualMediaRequest(
+                                    ActivityResultContracts.PickVisualMedia.ImageOnly,
+                                ),
+                            )
+                        }.onFailure { ChatSession.expectExternalActivity = false }
                     }
                 }
             }
@@ -1064,10 +1079,37 @@ private fun RdIStarredPage(thread: ChatThread, onBack: () -> Unit) {
     }
 }
 
+/** ROUND 95: Clear chat is destructive — it now asks first (both
+ *  entry points: Privacy & safety and Options). */
+@Composable
+private fun RdIClearChatConfirm(onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            Modifier.clip(RoundedCornerShape(24.dp)).background(RdICard).padding(22.dp),
+        ) {
+            Text(
+                "Clear this chat?", color = Color.White, fontSize = 19.sp,
+                fontWeight = FontWeight.SemiBold, fontFamily = InterTight,
+            )
+            Text(
+                "Messages are removed from this device. This can't be undone.",
+                color = RdISub, fontSize = 13.sp,
+                modifier = Modifier.padding(top = 8.dp), fontFamily = PoppinsFamily,
+            )
+            Spacer(Modifier.height(20.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                RdIPill("Cancel", filled = false) { onDismiss() }
+                RdIPill("Clear chat", filled = true) { onConfirm() }
+            }
+        }
+    }
+}
+
 @Composable
 private fun RdIPrivacyPage(thread: ChatThread, onBack: () -> Unit) {
     val blockedUids by AppState.blockedUids.collectAsState()
     val blocked = thread.person.uid in blockedUids
+    var confirmClear by remember { mutableStateOf(false) }
     RdISubPage(bottom = 40.dp) {
         item { RdISubHeader("Privacy & safety", onBack) }
         item {
@@ -1083,11 +1125,20 @@ private fun RdIPrivacyPage(thread: ChatThread, onBack: () -> Unit) {
                 }
                 RdIDivider()
                 RdINavRow("Clear chat", "Removes messages from this device", danger = true, chevron = false) {
-                    AppState.repo.clearChat(thread.id)
-                    AppState.toast("Chat cleared")
+                    confirmClear = true
                 }
             }
         }
+    }
+    if (confirmClear) {
+        RdIClearChatConfirm(
+            onDismiss = { confirmClear = false },
+            onConfirm = {
+                confirmClear = false
+                AppState.repo.clearChat(thread.id)
+                AppState.toast("Chat cleared")
+            },
+        )
     }
 }
 
@@ -1128,6 +1179,7 @@ private fun RdIOptionsPage(thread: ChatThread, onBack: () -> Unit) {
     val muted = thread.id in mutedSet
     val blockedUids by AppState.blockedUids.collectAsState()
     val blocked = thread.person.uid in blockedUids
+    var confirmClear by remember { mutableStateOf(false) }
     RdISubPage(bottom = 40.dp) {
         item { RdISubHeader("Options", onBack) }
         item {
@@ -1139,8 +1191,7 @@ private fun RdIOptionsPage(thread: ChatThread, onBack: () -> Unit) {
                 }
                 RdIDivider()
                 RdINavRow("Clear chat", danger = true, chevron = false) {
-                    AppState.repo.clearChat(thread.id)
-                    AppState.toast("Chat cleared")
+                    confirmClear = true
                 }
                 RdIDivider()
                 RdINavRow(if (blocked) "Unblock" else "Block", danger = true, chevron = false) {
@@ -1154,5 +1205,15 @@ private fun RdIOptionsPage(thread: ChatThread, onBack: () -> Unit) {
                 }
             }
         }
+    }
+    if (confirmClear) {
+        RdIClearChatConfirm(
+            onDismiss = { confirmClear = false },
+            onConfirm = {
+                confirmClear = false
+                AppState.repo.clearChat(thread.id)
+                AppState.toast("Chat cleared")
+            },
+        )
     }
 }

@@ -284,11 +284,15 @@ object AiJobs {
     const val COMPANION_KEY: String = "tika-companion"
     private const val COMPANION_LABEL: String = "typing…"
 
-    /** ROUND 73: the companion job's backstop ceiling — the same
-     *  660 s as [launch]'s default, because the companion also runs
-     *  /babeg, whose own self-bound inside GeminiClient is 600 s.
-     *  Pure backstop against a wedged job; see [launch]. */
-    private const val COMPANION_TIMEOUT_MS: Long = 660_000L
+    /** ROUND 73: the companion job's backstop ceiling — the
+     *  companion also runs /babeg, whose own self-bound inside
+     *  GeminiClient is 600 s. ROUND 95: raised 660 s -> 840 s —
+     *  the cascade worst case (game ceiling + fallback/provider
+     *  retries around it) can legitimately pass 660 s, and the
+     *  watchdog was expiring jobs that would still have landed.
+     *  Companion only; normal-chat [launch] keeps 660 s. Pure
+     *  backstop against a wedged job; see [launch]. */
+    private const val COMPANION_TIMEOUT_MS: Long = 840_000L
 
     /**
      * Launch [block] as the AI job for chat [key], showing [label]

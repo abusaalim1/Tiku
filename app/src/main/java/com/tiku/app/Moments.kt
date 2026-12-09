@@ -10,6 +10,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -78,6 +79,7 @@ private fun buildMomentsWebView(
     ctx: Context,
     onProgress: (Int) -> Unit,
     onMainFrameError: () -> Unit,
+    onRenderGone: () -> Unit,
     onLoadStarted: () -> Unit,
     onFileChooser: (ValueCallback<Array<Uri>>, String) -> Unit,
 ): WebView {
@@ -132,6 +134,14 @@ private fun buildMomentsWebView(
 
         override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
             if (request?.isForMainFrame == true) onMainFrameError()
+        }
+
+        // ROUND 95: renderer death must not take the app with it —
+        // claim the event and route to the existing error/retry face
+        // (Retry rebuilds the WebView; a gone renderer can't reload).
+        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+            onRenderGone()
+            return true
         }
     }
     wv.webChromeClient = object : WebChromeClient() {
@@ -196,6 +206,9 @@ fun MomentsScreen() {
     val progressState = remember { mutableIntStateOf(0) }
     val errorState = remember { mutableStateOf(false) }
     val fileCallbackState = remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    // ROUND 95: bumped to rebuild the WebView after renderer death.
+    val webAttemptState = remember { mutableIntStateOf(0) }
+    val renderGoneState = remember { mutableStateOf(false) }
 
     val pickFile = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent(),
@@ -205,7 +218,7 @@ fun MomentsScreen() {
         cb?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
     }
 
-    val webView = remember {
+    val webView = remember(webAttemptState.intValue) {
         // ROUND 68 (WS13): the ACTIVITY context, not applicationContext
         // — Watch.kt's Round-15 lesson: an application-context WebView
         // broke video-surface compositing on the owner's phone (black
@@ -220,6 +233,7 @@ fun MomentsScreen() {
             ctx = ctx,
             onProgress = { progressState.intValue = it },
             onMainFrameError = { errorState.value = true },
+            onRenderGone = { renderGoneState.value = true; errorState.value = true },
             onLoadStarted = { errorState.value = false },
             onFileChooser = { callback, accept ->
                 // A stale pending request (page navigated mid-pick) is
@@ -231,6 +245,10 @@ fun MomentsScreen() {
                 ChatSession.expectExternalActivity = true
                 runCatching { pickFile.launch(accept) }
                     .onFailure {
+                        // ROUND 95: launch failed — no external activity
+                        // is coming, so the flag must not stay set (it
+                        // would swallow the next real re-lock).
+                        ChatSession.expectExternalActivity = false
                         fileCallbackState.value = null
                         callback.onReceiveValue(null)
                     }
@@ -281,7 +299,9 @@ fun MomentsScreen() {
         Box(Modifier.weight(1f).fillMaxWidth()) {
             // The AndroidView is ALWAYS composed (single slot, never
             // swapped out) — the error state overlays it opaquely.
-            AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
+            androidx.compose.runtime.key(webAttemptState.intValue) {
+                AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
+            }
             if (errorState.value) {
                 Column(
                     Modifier.fillMaxSize().background(Color.Black),
@@ -303,7 +323,14 @@ fun MomentsScreen() {
                         Modifier.padding(top = 20.dp).clip(CircleShape)
                             .background(Rose).press {
                                 errorState.value = false
-                                if (webView.url.isNullOrBlank()) webView.loadUrl(MOMENTS_URL)
+                                // ROUND 95: if the renderer is gone the
+                                // view is dead — rebuild it instead of
+                                // reloading a corpse.
+                                if (renderGoneState.value) {
+                                    renderGoneState.value = false
+                                    webAttemptState.intValue++
+                                }
+                                else if (webView.url.isNullOrBlank()) webView.loadUrl(MOMENTS_URL)
                                 else webView.reload()
                             }
                             .padding(horizontal = 26.dp, vertical = 12.dp),

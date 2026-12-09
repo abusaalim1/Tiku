@@ -27,6 +27,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -264,23 +269,40 @@ object ChatExport {
         return sb.toString()
     }
 
+    // ROUND 95: export scope — building the transcript + writing the
+    // file happen on IO, never on the UI thread.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     fun share(ctx: Context, thread: ChatThread) {
-        val ok = runCatching {
-            val safe = thread.person.username.ifBlank { thread.id }
-                .filter { it.isLetterOrDigit() || it == '_' || it == '-' }
-                .ifEmpty { "chat" }
-            val f = File(ctx.cacheDir, "tiku-chat-$safe.txt")
-            f.writeText(buildText(thread), Charsets.UTF_8)
-            val uri = FileProvider.getUriForFile(ctx, "tiku.app.fileprovider", f)
-            val send = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "Tiku chat with ${thread.displayName}")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            ctx.startActivity(Intent.createChooser(send, "Export chat"))
-            true
-        }.getOrDefault(false)
-        if (!ok) AppState.toast("Couldn't export this chat")
+        scope.launch {
+            val ok = runCatching {
+                val safe = thread.person.username.ifBlank { thread.id }
+                    .filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+                    .ifEmpty { "chat" }
+                val f = withContext(Dispatchers.IO) {
+                    // ROUND 95: the previous export file is deleted
+                    // here, on the next export — deleting right after
+                    // startActivity would race the receiving app
+                    // reading the granted URI (the chooser gives no
+                    // completion signal to delete safely on).
+                    ctx.cacheDir.listFiles { file ->
+                        file.name.startsWith("tiku-chat-") && file.name.endsWith(".txt")
+                    }?.forEach { runCatching { it.delete() } }
+                    File(ctx.cacheDir, "tiku-chat-$safe.txt").apply {
+                        writeText(buildText(thread), Charsets.UTF_8)
+                    }
+                }
+                val uri = FileProvider.getUriForFile(ctx, "tiku.app.fileprovider", f)
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, "Tiku chat with ${thread.displayName}")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                ctx.startActivity(Intent.createChooser(send, "Export chat"))
+                true
+            }.getOrDefault(false)
+            if (!ok) AppState.toast("Couldn't export this chat")
+        }
     }
 }

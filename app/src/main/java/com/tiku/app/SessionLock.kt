@@ -311,6 +311,20 @@ object ChatSession {
         // decrypted state must not be reconstructible after exit
         AppState.threads.value = emptyList()
         AppState.typing.value = emptyMap()
+        // ROUND 95: the rest of the gated state goes too — notes,
+        // blocked lists, any open story, a stashed notification
+        // target and the in-Home destination must not survive into
+        // the next session (or render over the facade), and an open
+        // bottom sheet / standing toast closes with the lock.
+        AppState.notes.value = emptyMap()
+        AppState.blockedUids.value = emptySet()
+        AppState.blockedPeople.value = emptyList()
+        AppState.story = null
+        AppState.pendingChatThread = null
+        AppState.goTik(0)
+        AppState.closeSheet()
+        AppState.clearToast()
+        NikahStore.unwatchAll() // ROUND 95: decrypted ceremony state dies with the lock
         unlocked = false
         if (!AppState.isFacade(AppState.screen)) AppState.instantGo(Screen.Facade)
     }
@@ -330,6 +344,11 @@ object ChatSession {
             if (!Config.PREVIEW_UI_ONLY && unlocked && FirebaseEngine.signedIn) {
                 FirebaseEngine.setPresence(false)
             }
+            // ROUND 95: even on the relaxed exit an open sheet / toast
+            // must not survive over the facade (the session itself
+            // stays alive, per the lock-off rule above).
+            AppState.closeSheet()
+            AppState.clearToast()
             if (!AppState.isFacade(AppState.screen)) AppState.instantGo(Screen.Facade)
             AppState.toast("Back to Tiku")
             return
@@ -363,9 +382,12 @@ object ChatSession {
         (ctx as? android.app.Activity)?.let { PushAlerts.maybeRequestPermission(it) }
         val onboarded = c.getSharedPreferences("tiku_prefs", Context.MODE_PRIVATE)
             .getBoolean("onboarded", false)
-        // from here on the user is inside the gated flow — any exit must re-lock
-        unlocked = true
+        // ROUND 95: [unlocked] is set ONLY on the paths that actually
+        // land inside Tik (preview / fast lane below). It used to be
+        // set here, before routing — so the Welcome / Restore exits
+        // left a live "unlocked" flag behind with no session behind it.
         if (Config.PREVIEW_UI_ONLY) {
+            unlocked = true
             val seeded = PreviewStore.seedThreads()
             AppState.threads.value = seeded
             AppState.typing.value = emptyMap()
@@ -391,6 +413,9 @@ object ChatSession {
                 // returning-user check still runs on every path that
                 // actually routes by it (below), and the engine start +
                 // presence happen exactly as before.
+                // from here on the user is inside Tik — any exit must
+                // re-lock; set before start() (its session gate reads it)
+                unlocked = true
                 FirebaseEngine.start(c)
                 FirebaseEngine.setPresence(true)
                 AppState.scope.launch { FirebaseEngine.loadMyProfile() }
@@ -398,14 +423,17 @@ object ChatSession {
                 // ROUND 5: tri-state check — a FAILED account check (offline) used
                 // to throw out of this flow; it must never be read as "new user".
                 val returning = if (signedIn) FirebaseEngine.returningUserCheck() else false
+                // ROUND 95: every non-Home exit clears [unlocked] — no
+                // session was established on these paths.
                 when {
-                    !signedIn -> { AppState.go(Screen.Welcome); return }
-                    returning == true -> { AppState.go(Screen.Restore); return }
+                    !signedIn -> { unlocked = false; AppState.go(Screen.Welcome); return }
+                    returning == true -> { unlocked = false; AppState.go(Screen.Restore); return }
                     returning == null -> {
+                        unlocked = false
                         AppState.toast("Couldn't check your account — check your connection and try again")
                         AppState.go(Screen.Welcome); return
                     }
-                    else -> { AppState.go(Screen.Welcome); return }
+                    else -> { unlocked = false; AppState.go(Screen.Welcome); return }
                 }
             }
         }

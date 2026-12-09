@@ -73,12 +73,14 @@ object OwnerVault {
         val msgId: String,
         /** "text" | "image" | "voice" | "video" | "audio" (Firestore kind strings). */
         val kind: String,
-        val text: String = "",
-        val senderName: String = "",
-        val senderUsername: String = "",
-        val sentAtMs: Long = 0L,
+        // ROUND 95: var — stashText refreshes these on re-stash, and
+        // mediaFile is recorded only after the payload write succeeds.
+        var text: String = "",
+        var senderName: String = "",
+        var senderUsername: String = "",
+        var sentAtMs: Long = 0L,
         /** Payload file name inside owner_vault/ ("" = none — text entries, or none yet). */
-        val mediaFile: String = "",
+        var mediaFile: String = "",
         val mime: String = "",
         val durSec: Int = 0,
         val amps: List<Int> = emptyList(),
@@ -94,6 +96,11 @@ object OwnerVault {
     private val lock = Any()
     private val entries = LinkedHashMap<String, Entry>()
     @Volatile private var loaded = false
+    /** ROUND 95: set when index.json existed but would not parse; the
+     *  corrupt file is copied aside in init and persistAsync refuses
+     *  to overwrite it until that backup is in place. */
+    @Volatile private var indexCorrupt = false
+    @Volatile private var indexBackedUp = false
     @Volatile private var appCtx: Context? = null
     private val io = Executors.newSingleThreadExecutor { r ->
         Thread(r, "tiku-owner-vault").apply { isDaemon = true }
@@ -117,7 +124,7 @@ object OwnerVault {
         if (loaded) return
         synchronized(lock) {
             if (loaded) return
-            runCatching {
+            val parsed = runCatching {
                 val f = File(dir(ctx), "index.json")
                 if (f.exists()) {
                     val arr = JSONArray(f.readText())
@@ -146,12 +153,31 @@ object OwnerVault {
                     }
                 }
             }
+            if (parsed.isFailure) {
+                // ROUND 95: unparseable index — copy it aside BEFORE
+                // anything may overwrite it; never silently persist
+                // over the only copy of the vault's metadata.
+                indexCorrupt = true
+                runCatching {
+                    val f = File(dir(ctx), "index.json")
+                    if (f.exists()) {
+                        f.copyTo(
+                            File(dir(ctx), "index.json.corrupt-${System.currentTimeMillis()}"),
+                            overwrite = false,
+                        )
+                        indexBackedUp = true
+                    } else indexBackedUp = true
+                }
+            }
             loaded = true
         }
     }
 
     private fun persistAsync() {
         val ctx = appCtx ?: return
+        // ROUND 95: don't persist over a corrupt index until its
+        // backup copy exists (init makes it; this is the belt).
+        if (indexCorrupt && !indexBackedUp) return
         io.execute {
             runCatching {
                 val snapshot = synchronized(lock) { entries.values.toList() }
@@ -187,17 +213,35 @@ object OwnerVault {
         if (!OwnerState.isOwner) return
         init(ctx)
         if (m.me || m.kind != MsgKind.TEXT || m.text.isEmpty() || m.deletedForEveryone) return
+        var changed = false
         synchronized(lock) {
             val k = key(chatId, m.id)
-            if (entries.containsKey(k)) return
-            entries[k] = Entry(
-                chatId = chatId, msgId = m.id, kind = "text", text = m.text,
-                senderName = senderName, senderUsername = senderUsername,
-                sentAtMs = m.tsMs,
-            )
-            bump()
+            val existing = entries[k]
+            if (existing != null) {
+                // ROUND 95: re-stash refreshes the kept copy (e.g. an
+                // edited message re-decrypted) instead of freezing
+                // the first-seen text forever.
+                if (existing.text != m.text || existing.senderName != senderName ||
+                    existing.senderUsername != senderUsername || existing.sentAtMs != m.tsMs
+                ) {
+                    existing.text = m.text
+                    existing.senderName = senderName
+                    existing.senderUsername = senderUsername
+                    existing.sentAtMs = m.tsMs
+                    changed = true
+                    bump()
+                }
+            } else {
+                entries[k] = Entry(
+                    chatId = chatId, msgId = m.id, kind = "text", text = m.text,
+                    senderName = senderName, senderUsername = senderUsername,
+                    sentAtMs = m.tsMs,
+                )
+                changed = true
+                bump()
+            }
         }
-        persistAsync()
+        if (changed) persistAsync()
     }
 
     /** True when a media payload for this message is already vaulted —
@@ -229,10 +273,14 @@ object OwnerVault {
             val k = key(chatId, m.id)
             val existing = entries[k]
             if (existing != null && existing.mediaFile.isNotEmpty()) return
+            // ROUND 95: mediaFile stays "" until the payload write
+            // below actually succeeds — recording it up front made a
+            // failed write look vaulted forever (hasMedia lied and
+            // the retry never happened).
             entries[k] = Entry(
                 chatId = chatId, msgId = m.id, kind = kindStr,
                 senderName = senderName, senderUsername = senderUsername,
-                sentAtMs = m.tsMs, mediaFile = fname, mime = m.mimeType,
+                sentAtMs = m.tsMs, mediaFile = "", mime = m.mimeType,
                 durSec = m.voiceDurSec, amps = m.amps,
                 deletedAtMs = existing?.deletedAtMs ?: 0L,
                 firstSeenDeletedMs = existing?.firstSeenDeletedMs ?: 0L,
@@ -240,7 +288,16 @@ object OwnerVault {
             bump()
         }
         io.execute {
-            runCatching { File(dir(ctx), fname).writeBytes(bytes) }
+            val target = File(dir(ctx), fname)
+            val wrote = runCatching { target.writeBytes(bytes) }.isSuccess
+            if (wrote) {
+                synchronized(lock) {
+                    entries[key(chatId, m.id)]?.let { it.mediaFile = fname }
+                    bump()
+                }
+            } else {
+                runCatching { target.delete() } // no partial payload
+            }
             persistAsync()
         }
     }

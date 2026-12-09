@@ -238,14 +238,16 @@ class MainActivity : ComponentActivity() {
         // death (e.g. swiped from recents — the process is going away
         // and this is the last chance to write it). Guarded on
         // isChangingConfigurations: a rotation must NOT flip the user
-        // offline. Fire-and-forget; if the write doesn't land before
-        // the process dies, the reader's staleness window is the
+        // offline. ROUND 95: markOfflineOnExit also fires the
+        // synchronous REST write — the SDK update alone is queued
+        // in-process and can die with the process before landing.
+        // If neither lands, the reader's staleness window is the
         // backstop. This never runs while the session is merely
         // backgrounded (onPause/onStop don't destroy the activity).
         if (!isChangingConfigurations && !Config.PREVIEW_UI_ONLY &&
             ChatSession.unlocked && FirebaseEngine.signedIn
         ) {
-            FirebaseEngine.setPresence(false)
+            FirebaseEngine.markOfflineOnExit()
         }
         super.onDestroy()
     }

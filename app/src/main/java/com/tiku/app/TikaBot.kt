@@ -88,6 +88,7 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -169,11 +170,25 @@ object TikaBotStore {
     private val _liveText = MutableStateFlow<String?>(null)
     val liveText: StateFlow<String?> = _liveText
 
+    /** ROUND 95: which job owns the current live partial (the
+     *  job's Handle, by identity). A stale job finishing late
+     *  must not clear the NEXT job's streaming text. */
+    @Volatile private var liveTextOwner: Any? = null
+
     /** Set the streaming partial (null clears it). Called from the
      *  streaming callback, which fires on Dispatchers.IO — a plain
-     *  StateFlow write, safe from any thread. */
-    fun setLiveText(t: String?) {
-        _liveText.value = t
+     *  StateFlow write, safe from any thread. ROUND 95: [owner]
+     *  is the writing job's Handle — a clear carrying an owner
+     *  only lands while that job still owns the partial; an
+     *  ownerless clear (delete / reset) always lands. */
+    fun setLiveText(t: String?, owner: Any? = null) {
+        if (t != null) {
+            liveTextOwner = owner
+            _liveText.value = t
+        } else if (owner == null || owner === liveTextOwner) {
+            liveTextOwner = null
+            _liveText.value = null
+        }
     }
 
     /** The Messages-list row subtitle: "AI companion" until the first
@@ -269,6 +284,14 @@ object TikaBotStore {
     fun ensureLoaded() {
         val key = if (Config.PREVIEW_UI_ONLY) "preview" else runCatching { myUidKey() }.getOrDefault("")
         if (loadedKey == key && loadedKey != null) return
+        // ROUND 95: an account switch cancels the previous
+        // account's in-flight companion job — its handle goes
+        // stale, so its reply can never land in (or persist
+        // into) the new account's store.
+        if (loadedKey != null) {
+            AiJobs.cancelCompanion()
+            setLiveText(null)
+        }
         loadedKey = key
         val p = prefs()
         _gender.value = p?.getString("gender", null)
@@ -365,8 +388,21 @@ object TikaBotStore {
             .apply()
     }
 
+    /** ROUND 95: true while the loaded store still belongs to
+     *  the signed-in account. A job landing after an account
+     *  switch (before ensureLoaded ran for the new account)
+     *  must not append — persist() would write the old
+     *  account's transcript into the new account's prefs. */
+    private fun accountCurrent(): Boolean {
+        val loaded = loadedKey ?: return true
+        val key = if (Config.PREVIEW_UI_ONLY) "preview"
+            else runCatching { myUidKey() }.getOrDefault("")
+        return loaded == key
+    }
+
     private fun append(msg: BotMsg) {
-        _messages.value = _messages.value + msg
+        if (!accountCurrent()) return // ROUND 95: see above
+        _messages.update { it + msg } // ROUND 95: atomic (was read-modify-write)
         persist()
     }
 
@@ -394,13 +430,16 @@ object TikaBotStore {
      *  index is a stable-enough handle here (a Reset wipes the
      *  reactions with the history). */
     fun toggleReaction(index: Int, emoji: String) {
-        val list = _messages.value
-        if (index !in list.indices) return
-        val m = list[index]
-        if (m.sys) return
-        val next = if (m.reaction == emoji) null else emoji
-        _messages.value = list.toMutableList().also { it[index] = m.copy(reaction = next) }
-        persist()
+        var changed = false
+        _messages.update { list -> // ROUND 95: atomic mutation
+            val m = list.getOrNull(index)
+            if (m == null || m.sys) list else {
+                changed = true
+                val next = if (m.reaction == emoji) null else emoji
+                list.toMutableList().also { it[index] = m.copy(reaction = next) }
+            }
+        }
+        if (changed) persist()
     }
 
     /** ROUND 73 (message-menu parity): star the message at [index]
@@ -408,12 +447,15 @@ object TikaBotStore {
      *  under "s". Bounds-checked like [toggleReaction]; system
      *  lines carry no menu and are never starred. */
     fun toggleStar(index: Int) {
-        val list = _messages.value
-        if (index !in list.indices) return
-        val m = list[index]
-        if (m.sys) return
-        _messages.value = list.toMutableList().also { it[index] = m.copy(starred = !m.starred) }
-        persist()
+        var changed = false
+        _messages.update { list -> // ROUND 95: atomic mutation
+            val m = list.getOrNull(index)
+            if (m == null || m.sys) list else {
+                changed = true
+                list.toMutableList().also { it[index] = m.copy(starred = !m.starred) }
+            }
+        }
+        if (changed) persist()
     }
 
     /** ROUND 73 (message-menu parity): pin the message at [index]
@@ -421,12 +463,15 @@ object TikaBotStore {
      *  under "p". The latest pinned message rides the strip under
      *  the companion header. */
     fun togglePin(index: Int) {
-        val list = _messages.value
-        if (index !in list.indices) return
-        val m = list[index]
-        if (m.sys) return
-        _messages.value = list.toMutableList().also { it[index] = m.copy(pinned = !m.pinned) }
-        persist()
+        var changed = false
+        _messages.update { list -> // ROUND 95: atomic mutation
+            val m = list.getOrNull(index)
+            if (m == null || m.sys) list else {
+                changed = true
+                list.toMutableList().also { it[index] = m.copy(pinned = !m.pinned) }
+            }
+        }
+        if (changed) persist()
     }
 
     /** ROUND 73 (message-menu parity): replace the TEXT of my own
@@ -438,14 +483,19 @@ object TikaBotStore {
      *  never regenerates or alters Tika's reply, and quotes other
      *  messages hold of this one keep their snapshots. */
     fun editMessageText(index: Int, newText: String) {
-        val list = _messages.value
-        if (index !in list.indices) return
-        val m = list[index]
-        if (m.sys || !m.mine || m.img != null || m.game != null) return
         val t = newText.trim()
-        if (t.isEmpty() || t == m.text) return
-        _messages.value = list.toMutableList().also { it[index] = m.copy(text = t) }
-        persist()
+        if (t.isEmpty()) return
+        var changed = false
+        _messages.update { list -> // ROUND 95: atomic mutation
+            val m = list.getOrNull(index)
+            if (m == null || m.sys || !m.mine || m.img != null || m.game != null || t == m.text) {
+                list
+            } else {
+                changed = true
+                list.toMutableList().also { it[index] = m.copy(text = t) }
+            }
+        }
+        if (changed) persist()
     }
 
     /** ROUND 73 (message-menu parity): remove the message at
@@ -456,10 +506,17 @@ object TikaBotStore {
      *  their snapshots by design — a quote is a copy of the text,
      *  not a reference. Bounds-checked: a stale index is a no-op. */
     fun deleteMessage(index: Int) {
-        val list = _messages.value
-        if (index !in list.indices) return
-        val m = list[index]
-        _messages.value = list.toMutableList().also { it.removeAt(index) }
+        var list: List<BotMsg> = emptyList()
+        var removed: BotMsg? = null
+        _messages.update { cur -> // ROUND 95: atomic mutation
+            list = cur
+            val m = cur.getOrNull(index)
+            if (m == null) cur else {
+                removed = m
+                cur.toMutableList().also { it.removeAt(index) }
+            }
+        }
+        val m = removed ?: return
         persist()
         if (m.img != null) runCatching { File(m.img).delete() }
         if (m.game != null) runCatching { File(m.game).delete() }
@@ -496,8 +553,9 @@ object TikaBotStore {
     }
 
     fun appendSys(text: String) {
+        if (!accountCurrent()) return // ROUND 95: see append
         // In-memory only — persist() deliberately skips sys lines.
-        _messages.value = _messages.value + BotMsg(false, text, sys = true)
+        _messages.update { it + BotMsg(false, text, sys = true) } // ROUND 95: atomic
         refreshPreview()
     }
 
@@ -538,12 +596,16 @@ object TikaBotStore {
      *  local nickname + theme reset with the chat (they described
      *  this companion), and saved /babeg game files go too. */
     fun reset() {
+        // ROUND 95: cancel any in-flight companion job FIRST —
+        // otherwise its reply lands in the freshly-reset chat
+        // (and re-persists into the cleared store).
+        AiJobs.cancelCompanion()
         _gender.value = null
         _role.value = null
         _nickname.value = null
         _themeId.value = ""
         _customWallpaper.value = null
-        _liveText.value = null
+        setLiveText(null) // ROUND 95: also drops the live-text owner
         _messages.value = emptyList()
         prefs()?.edit()?.clear()?.apply()
         runCatching { imageDir().deleteRecursively() }
@@ -1049,18 +1111,20 @@ fun TikaBotScreen() {
         // lands nothing.
         val outcome = GeminiClient.companionReplyStreaming(
             TikaBotStore.aiHistory(), persona,
-        ) { partial -> if (job.isActive()) TikaBotStore.setLiveText(partial) }
+        ) { partial -> if (job.isActive()) TikaBotStore.setLiveText(partial, owner = job) }
+        // ROUND 95: clears carry this job as owner — a stale job
+        // can never wipe the next job's live partial.
         if (!job.isActive()) {
-            TikaBotStore.setLiveText(null)
+            TikaBotStore.setLiveText(null, owner = job)
             return
         }
         when (outcome) {
             is GeminiClient.Outcome.Ok -> {
                 TikaBotStore.appendBot(outcome.value)
-                TikaBotStore.setLiveText(null)
+                TikaBotStore.setLiveText(null, owner = job)
             }
             else -> {
-                TikaBotStore.setLiveText(null)
+                TikaBotStore.setLiveText(null, owner = job)
                 TikaBotStore.appendSys("Tika couldn't reply — try again")
             }
         }
@@ -1124,7 +1188,15 @@ fun TikaBotScreen() {
                                     f.writeText(out.value, Charsets.UTF_8)
                                     f.absolutePath
                                 }
-                                TikaBotStore.appendBotGame("Your game is ready — tap to play", path)
+                                // ROUND 95: recheck AFTER the file
+                                // IO — a job cancelled/expired
+                                // mid-write lands nothing and its
+                                // orphan file is deleted.
+                                if (job.isActive()) {
+                                    TikaBotStore.appendBotGame("Your game is ready — tap to play", path)
+                                } else {
+                                    runCatching { File(path).delete() }
+                                }
                             }
                             else -> TikaBotStore.appendSys("Tika couldn't build that game — try again")
                         }
@@ -1157,7 +1229,12 @@ fun TikaBotScreen() {
                                         f.writeBytes(stream.toByteArray())
                                         f.absolutePath
                                     }
-                                    TikaBotStore.appendBotImage(path)
+                                    // ROUND 95: recheck after IO (see game branch).
+                                    if (job.isActive()) {
+                                        TikaBotStore.appendBotImage(path)
+                                    } else {
+                                        runCatching { File(path).delete() }
+                                    }
                                 }
                                 else -> TikaBotStore.appendSys("Tika couldn't create that photo — try again")
                             }
@@ -1276,6 +1353,12 @@ fun TikaBotScreen() {
                     val f = File(dir, "${System.currentTimeMillis()}.jpg")
                     f.writeBytes(jpeg)
                     f.absolutePath
+                }
+                // ROUND 95: recheck after the file IO — a stale
+                // job appends no photo turn and leaves no orphan.
+                if (!job.isActive()) {
+                    runCatching { File(path).delete() }
+                    return@launchCompanion
                 }
                 // The history BEFORE this photo turn — the vision
                 // call carries the photo as its own final turn.
@@ -1804,9 +1887,15 @@ fun TikaBotScreen() {
                     menuIdx = null
                 },
                 onDelete = {
-                    if (editingIdx == mi) {
+                    val ei = editingIdx
+                    if (ei == mi) {
                         editingIdx = null
                         input = ""
+                    } else if (ei != null && mi < ei) {
+                        // ROUND 95: deleting an earlier message
+                        // shifts the edit target down with it —
+                        // otherwise Send edits the wrong message.
+                        editingIdx = ei - 1
                     }
                     TikaBotStore.deleteMessage(mi)
                     menuIdx = null

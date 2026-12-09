@@ -134,6 +134,19 @@ object AiShare {
      *  fetch is a no-op; after it, the explicit call refetches. */
     private const val PEOPLE_CACHE_TTL_MS = 30L * 60 * 1000
 
+    /** ROUND 95: approve/revoke ordering guard. [revokeMine]
+     *  bumps this BEFORE its delete launches; [approve] captures
+     *  it and, if it changed while the copy write was in flight,
+     *  deletes the copy it just wrote — a revoke always wins and
+     *  a shared copy can never resurrect after removal. */
+    @Volatile private var shareGeneration = 0L
+
+    /** ROUND 95: uids with a requestAccess write in flight — a
+     *  double-tap (or a tap before the outgoing listener echoes
+     *  the pending request back) must not mint duplicate request
+     *  docs that bypass the one-pending / cooldown law. */
+    private val requestInFlight = mutableSetOf<String>()
+
     private var incomingReg: ListenerRegistration? = null
     private var outgoingReg: ListenerRegistration? = null
     private var sharedReg: ListenerRegistration? = null
@@ -337,20 +350,32 @@ object AiShare {
         val me = myUid
         if (me.isEmpty() || person.uid.isEmpty() || person.uid == me) return
         if (requestBlockReason(person.uid) != null) return
+        // ROUND 95: in-flight guard (see [requestInFlight]). A
+        // deterministic doc id was rejected: firestore.rules
+        // allow create only as owner+pending and update only by
+        // the target from pending, so re-asking after a decline
+        // on the same id would be an owner update and denied.
+        synchronized(requestInFlight) {
+            if (!requestInFlight.add(person.uid)) return
+        }
         FirebaseEngine.scope.launch {
-            runCatching {
-                db.collection(REQUESTS_COLL).add(
-                    mapOf(
-                        "fromUid" to me,
-                        "toUid" to person.uid,
-                        "toUsername" to person.username,
-                        "status" to "pending",
-                        "tsMs" to System.currentTimeMillis(),
-                        "decidedMs" to 0L,
-                    ),
-                ).await()
-            }.onFailure {
-                AppState.toast("Couldn't send the request — try again")
+            try {
+                runCatching {
+                    db.collection(REQUESTS_COLL).add(
+                        mapOf(
+                            "fromUid" to me,
+                            "toUid" to person.uid,
+                            "toUsername" to person.username,
+                            "status" to "pending",
+                            "tsMs" to System.currentTimeMillis(),
+                            "decidedMs" to 0L,
+                        ),
+                    ).await()
+                }.onFailure {
+                    AppState.toast("Couldn't send the request — try again")
+                }
+            } finally {
+                synchronized(requestInFlight) { requestInFlight.remove(person.uid) }
             }
         }
     }
@@ -360,9 +385,12 @@ object AiShare {
     /** Decline: the request closes forever (status + decidedMs are
      *  the only fields the target may write — the rules hold the
      *  same line). */
-    fun decline(req: ShareRequest) {
-        if (Config.PREVIEW_UI_ONLY) return
-        if (req.toUid != myUid || req.status != "pending") return
+    fun decline(req: ShareRequest, onResult: ((Boolean) -> Unit)? = null) {
+        // ROUND 95: [onResult] reports the write outcome so the
+        // consent dialog can un-busy itself on failure instead
+        // of sitting stuck (it was fire-and-forget).
+        if (Config.PREVIEW_UI_ONLY) { onResult?.invoke(false); return }
+        if (req.toUid != myUid || req.status != "pending") { onResult?.invoke(false); return }
         FirebaseEngine.scope.launch {
             runCatching {
                 db.collection(REQUESTS_COLL).document(req.id).update(
@@ -372,8 +400,11 @@ object AiShare {
                     ),
                 ).await()
                 if (_incoming.value?.id == req.id) _incoming.value = null
+            }.onSuccess {
+                onResult?.invoke(true)
             }.onFailure {
                 AppState.toast("Couldn't save your answer — try again")
+                onResult?.invoke(false)
             }
         }
     }
@@ -389,17 +420,28 @@ object AiShare {
      * failed copy write leaves the request pending and shares
      * nothing.
      */
-    fun approve(req: ShareRequest) {
-        if (Config.PREVIEW_UI_ONLY) return
+    fun approve(req: ShareRequest, onResult: ((Boolean) -> Unit)? = null) {
+        // ROUND 95: [onResult] as in [decline] — the dialog
+        // un-busies on any failure.
+        if (Config.PREVIEW_UI_ONLY) { onResult?.invoke(false); return }
         val me = myUid
-        if (me.isEmpty() || req.toUid != me || req.status != "pending") return
+        if (me.isEmpty() || req.toUid != me || req.status != "pending") {
+            onResult?.invoke(false); return
+        }
         // The snapshot content: the target's REAL local transcript —
         // system lines excluded (they never persist, so the store
         // doesn't carry them; filtered again for certainty).
         TikaBotStore.ensureLoaded()
-        val entries = TikaBotStore.snapshotForSharing().takeLast(SNAPSHOT_CAP)
+        // ROUND 95: byte-capped as well as count-capped (see
+        // [capSnapshotBytes]) — 500 long entries could pass
+        // Firestore's 1 MiB document limit and fail the write.
+        val entries = capSnapshotBytes(
+            TikaBotStore.snapshotForSharing().takeLast(SNAPSHOT_CAP),
+        )
         val now = System.currentTimeMillis()
+        val gen = shareGeneration // ROUND 95: revoke-wins guard
         FirebaseEngine.scope.launch {
+            if (shareGeneration != gen) { onResult?.invoke(false); return@launch }
             val write = runCatching {
                 db.collection(SHARED_COLL).document(me).set(
                     mapOf(
@@ -417,9 +459,19 @@ object AiShare {
             }
             if (write.isFailure) {
                 AppState.toast("Couldn't share — check your connection and try again")
+                onResult?.invoke(false)
                 return@launch
             }
-            runCatching {
+            // ROUND 95: a revoke landed while the copy write was
+            // in flight — delete the copy just written so the
+            // revoke wins; the request stays pending.
+            if (shareGeneration != gen) {
+                runCatching { db.collection(SHARED_COLL).document(me).delete().await() }
+                AppState.toast("Sharing was cancelled — the copy was removed")
+                onResult?.invoke(false)
+                return@launch
+            }
+            val flip = runCatching {
                 db.collection(REQUESTS_COLL).document(req.id).update(
                     mapOf(
                         "status" to "approved",
@@ -428,8 +480,50 @@ object AiShare {
                 ).await()
                 if (_incoming.value?.id == req.id) _incoming.value = null
             }
+            // ROUND 95: surface a failed second write honestly —
+            // the copy IS shared but the request still reads
+            // pending; never toast a clean "Shared" for that.
+            if (flip.isFailure) {
+                AppState.toast("Shared, but the request couldn't be closed — tap Approve again")
+                onResult?.invoke(false)
+                return@launch
+            }
             AppState.toast("Shared — thank you")
+            onResult?.invoke(true)
         }
+    }
+
+    /** ROUND 95: trim [entries] (oldest first) to a serialized
+     *  byte budget safely under Firestore's 1 MiB document
+     *  limit, keeping the NEWEST entries that fit. Per-entry
+     *  cost = UTF-8 text + who + fixed map/field overhead. A
+     *  single entry larger than the whole budget is truncated
+     *  by bytes so the newest turn still rides. */
+    private fun capSnapshotBytes(
+        entries: List<TikaBotStore.ShareEntry>,
+    ): List<TikaBotStore.ShareEntry> {
+        val budget = 900_000
+        var used = 0
+        val kept = ArrayDeque<TikaBotStore.ShareEntry>()
+        for (e in entries.asReversed()) {
+            val cost = e.text.toByteArray(Charsets.UTF_8).size +
+                e.who.length + 64
+            if (used + cost <= budget) {
+                kept.addFirst(e)
+                used += cost
+            } else if (kept.isEmpty()) {
+                val room = (budget - 128).coerceAtLeast(0)
+                val truncated = String(
+                    e.text.toByteArray(Charsets.UTF_8).copyOf(room),
+                    Charsets.UTF_8,
+                )
+                kept.addFirst(e.copy(text = truncated))
+                break
+            } else {
+                break
+            }
+        }
+        return kept.toList()
     }
 
     /** Revoke: delete MY shared copy (the rules let only the target
@@ -438,6 +532,7 @@ object AiShare {
         if (Config.PREVIEW_UI_ONLY) return
         val me = myUid
         if (me.isEmpty()) return
+        shareGeneration++ // ROUND 95: revoke wins over in-flight approve
         FirebaseEngine.scope.launch {
             runCatching {
                 db.collection(SHARED_COLL).document(me).delete().await()
@@ -518,12 +613,15 @@ fun AiShareConsentHost() {
 
 @Composable
 private fun AiShareConsentDialog(req: AiShare.ShareRequest, onDismiss: () -> Unit) {
-    var busy by remember { mutableStateOf(false) }
+    var busy by remember(req.id) { mutableStateOf(false) }
     val decided by AiShare.incoming.collectAsState()
     // The decision landed (either button's write, or the listener
     // clearing the pending request) — close.
     LaunchedEffect(decided) { if (decided?.id != req.id) onDismiss() }
-    Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
+    // ROUND 95: dismissal is ALWAYS allowed — a failed/slow
+    // write must never trap the user in a busy dialog (the
+    // banner re-opens it; the request stays pending).
+    Dialog(onDismissRequest = onDismiss) {
         Column(
             Modifier.clip(RoundedCornerShape(24.dp)).background(CardC).padding(22.dp),
         ) {
@@ -543,13 +641,14 @@ private fun AiShareConsentDialog(req: AiShare.ShareRequest, onDismiss: () -> Uni
                 Pill("Decline", Modifier.weight(1f), accent = false) {
                     if (!busy) {
                         busy = true
-                        AiShare.decline(req)
+                        // ROUND 95: un-busy on write failure.
+                        AiShare.decline(req) { ok -> if (!ok) busy = false }
                     }
                 }
                 Pill("Approve", Modifier.weight(1f), accent = true) {
                     if (!busy) {
                         busy = true
-                        AiShare.approve(req)
+                        AiShare.approve(req) { ok -> if (!ok) busy = false }
                     }
                 }
             }

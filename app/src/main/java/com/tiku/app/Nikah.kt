@@ -219,9 +219,29 @@ object NikahStore {
         regs[chatId] = reg
     }
 
+    /** ROUND 95: unwatch now actually drops everything the listener
+     *  held — the registration, the decoded state (real names,
+     *  witness names, signatures, mahr), and the peer/name maps — so
+     *  decrypted ceremony content does not outlive the chat/lock.
+     *  Callers: chat close + session lock (see report; the hooks live
+     *  in Chat.kt / SessionLock.kt). */
     fun unwatch(chatId: String) {
         regs.remove(chatId)?.remove()
+        flows.remove(chatId)?.value = null
+        peers.remove(chatId)
+        names.remove(chatId)
         if (presenceChatId == chatId) stopPresence()
+    }
+
+    /** ROUND 95: lock-time sweep — unwatch every chat at once. */
+    fun unwatchAll() {
+        regs.values.forEach { it.remove() }
+        regs.clear()
+        flows.values.forEach { it.value = null }
+        flows.clear()
+        peers.clear()
+        names.clear()
+        stopPresence()
     }
 
     // ---------------- decode ----------------
@@ -237,6 +257,9 @@ object NikahStore {
         } ?: emptyMap()
 
     private suspend fun decode(chatId: String, snap: DocumentSnapshot?) {
+        // ROUND 95: a decode landing after unwatch (chat closed /
+        // locked mid-flight) must not resurrect decrypted state.
+        if (!regs.containsKey(chatId)) return
         val out = flows.getOrPut(chatId) { MutableStateFlow(null) }
         if (snap == null || !snap.exists()) {
             out.value = NikahUiState(exists = false)
@@ -280,6 +303,7 @@ object NikahStore {
         }
         val (groomReal, groomFather) = decNames("nameGroomCt", "nameGroomIv")
         val (brideReal, brideFather) = decNames("nameBrideCt", "nameBrideIv")
+        if (!regs.containsKey(chatId)) return // ROUND 95: unwatched mid-decode
         out.value = NikahUiState(
             exists = true,
             status = snap.getString("status") ?: "active",
@@ -412,8 +436,19 @@ object NikahStore {
         val groomUid = if (myRole == "groom") me else peerUid
         val brideUid = if (myRole == "groom") peerUid else me
         scope.launch {
-            val ok = runCatching {
-                sessionRef(chatId).set(
+            // ROUND 95: create only when absent / not active, in a
+            // transaction — an unconditional set() let a second tap
+            // (or the partner racing) wipe a live ceremony back to
+            // step one. The full (non-merge) set still clears any
+            // previous ceremony's encrypted fields.
+            val created = tx(chatId) { txn ->
+                val ref = sessionRef(chatId)
+                val snap = txn.get(ref)
+                if (snap.exists() && snap.getString("status") == "active") {
+                    return@tx false
+                }
+                txn.set(
+                    ref,
                     mapOf(
                         "status" to "active",
                         // ROUND 65: a new ceremony starts at the
@@ -438,13 +473,14 @@ object NikahStore {
                         "inviteMsgId" to "",
                         "createdAt" to FieldValue.serverTimestamp(),
                     ),
-                ).await()
+                )
                 true
-            }.onFailure {
-                Log.e("TikuNikah", "create failed chat=$chatId", it)
-                AppState.toast("Couldn't start the Nikah — check your connection")
-            }.getOrDefault(false)
-            if (!ok) return@launch
+            }
+            if (created == null) return@launch // tx() already toasted
+            if (!created) {
+                AppState.toast("A Nikah ceremony is already in progress")
+                return@launch
+            }
             val fallback = "💍 $myName has invited you to a Nikah ceremony in Tiku. " +
                 "Open the latest Tiku to join the ceremony."
             FirebaseEngine.sendNikahCard(chatId, "invite", fallback, null) { msgId ->
@@ -492,7 +528,17 @@ object NikahStore {
                 return@launch
             }
             val (iv, ct) = Crypto.encryptText(key, text)
-            merge(chatId, mapOf("mahrCt" to ct, "mahrIv" to iv))
+            // ROUND 95: guarded write — a debounced pick landing after
+            // Propose/Accept (or a later step) must not overwrite the
+            // locked mahr. Only streams while still picking.
+            tx(chatId) { txn ->
+                val ref = sessionRef(chatId)
+                val snap = txn.get(ref)
+                if (snap.getString("status") != "active") return@tx
+                if (snap.getString("step") != NikahSteps.MAHR) return@tx
+                if (snap.getString("mahrPhase") != "picking") return@tx
+                txn.set(ref, mapOf("mahrCt" to ct, "mahrIv" to iv), SetOptions.merge())
+            }
         }
     }
 
@@ -641,6 +687,10 @@ object NikahStore {
         val me = FirebaseEngine.myUid()
         if (me.isEmpty()) return
         scope.launch {
+            // ROUND 95: keep the pre-claim decoded state — if the final
+            // re-read fails, the keepsake is built from this instead of
+            // a blank decoded-from-nothing state.
+            val preClaim = current(chatId)
             val claimed = tx(chatId) { txn ->
                 val ref = sessionRef(chatId)
                 val snap = txn.get(ref)
@@ -670,8 +720,14 @@ object NikahStore {
             // then land the self-contained keepsake card in the chat and
             // reflect "done" onto the invite card.
             val snap = runCatching { sessionRef(chatId).get().await() }.getOrNull()
-            decode(chatId, snap)
-            val st = current(chatId) ?: return@launch
+            // ROUND 95: never decode a failed/absent re-read (that
+            // blanked the keepsake); fall back to the pre-claim state,
+            // and abort entirely if neither is usable.
+            val st = if (snap != null && snap.exists()) {
+                decode(chatId, snap)
+                current(chatId)?.takeIf { it.exists } ?: preClaim
+            } else preClaim
+            if (st == null || !st.exists) return@launch
             val k = st.keepsake()
             val dateStr = java.text.SimpleDateFormat("d MMMM yyyy", java.util.Locale.US)
                 .format(java.util.Date(k.dateMs))
@@ -685,9 +741,20 @@ object NikahStore {
     /** Either partner, any time: the ceremony ends where it stands and
      *  the invite card in the chat reflects the cancellation. */
     fun cancel(chatId: String) {
-        val inviteMsgId = current(chatId)?.inviteMsgId ?: ""
-        merge(chatId, mapOf("status" to "cancelled"))
-        FirebaseEngine.setNikahInviteState(chatId, inviteMsgId, "cancelled")
+        scope.launch {
+            // ROUND 95: only an ACTIVE ceremony can be cancelled, in a
+            // transaction — a late/racing cancel must not overwrite a
+            // completed ("done") ceremony. The invite card is updated
+            // only after the write actually lands.
+            val inviteMsgId = tx(chatId) { txn ->
+                val ref = sessionRef(chatId)
+                val snap = txn.get(ref)
+                if (snap.getString("status") != "active") return@tx null
+                txn.set(ref, mapOf("status" to "cancelled"), SetOptions.merge())
+                snap.getString("inviteMsgId") ?: ""
+            } ?: return@launch
+            FirebaseEngine.setNikahInviteState(chatId, inviteMsgId, "cancelled")
+        }
     }
 }
 
@@ -741,7 +808,9 @@ class NikahSignatureView(ctx: Context) : View(ctx) {
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.action) {
             MotionEvent.ACTION_DOWN -> {
-                current = Path().apply { moveTo(e.x, e.y) }
+                // ROUND 95: lineTo a hair past the touch point so a
+                // single tap renders (and exports) a dot, not a blank.
+                current = Path().apply { moveTo(e.x, e.y); lineTo(e.x + 0.1f, e.y) }
                 strokes.add(current!!)
                 parent?.requestDisallowInterceptTouchEvent(true)
             }

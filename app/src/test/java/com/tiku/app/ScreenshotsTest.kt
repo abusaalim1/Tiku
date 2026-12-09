@@ -4242,6 +4242,43 @@ class ScreenshotsTest {
         shot("132-chat-presence-explicit-offline.png")
     }
 
+    @Test fun shot146_chatPresenceStaleHeartbeatOffline() {
+        // ROUND 95: the airplane/kill case under the tightened
+        // window — the peer's online flag still says true (they
+        // never got to write offline) but their heartbeat stamp is
+        // 100 s old, past the 90 s staleness window. The header must
+        // NOT show "Active now"; the exact last seen shows instead.
+        val th = AppState.threads.value.first()
+        val now = System.currentTimeMillis()
+        val stale = th.copy(
+            person = th.person.copy(
+                online = true,
+                lastSeenMs = now - 100_000L,
+                hbAtMs = now - 100_000L,
+            ),
+        )
+        AppState.threads.value = AppState.threads.value.map {
+            if (it.id == th.id) stale else it
+        }
+        AppState.go(Screen.Chat(th.id))
+        frame { ChatScreen(th.id) }
+        composeRule.waitForIdle()
+        org.junit.Assert.assertTrue(
+            "stale-heartbeat peer must not show Active now",
+            composeRule.onAllNodesWithText("Active now").fetchSemanticsNodes().isEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "stale-heartbeat peer must not carry the presence dot",
+            composeRule.onAllNodesWithTag("presence_dot", useUnmergedTree = true).fetchSemanticsNodes().isEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "stale-heartbeat peer must show the last seen",
+            composeRule.onAllNodesWithText("last seen", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        shot("146-chat-presence-stale-heartbeat-offline.png")
+    }
+
     /** ROUND 77 (WS-B) — the seen gate's truth table, proven at unit
      *  level (the Firestore write itself needs a live session and is
      *  NOT claimed here): seen-marking passes ONLY for a foregrounded,
@@ -6308,6 +6345,8 @@ class ScreenshotsTest {
      *  and a retained voice message still offers Save to device in
      *  its long-press menu. */
     @Test fun shot144_nonOwnerDeleteOwnerRetainsR94() {
+        // ROUND 95: retention renders only for the owner receiver.
+        OwnerState.previewOverride = true
         val p = PreviewStore.people.first()
         val id = PreviewRepo.startThreadWith(p)
         AppState.updateThread(id) { th ->

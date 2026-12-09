@@ -148,7 +148,7 @@ object VideoTimerPolicy {
     const val PRESET_LONG_SEC = 60
     /** Custom limits are whole seconds in [MIN_CUSTOM_SEC]..[MAX_CUSTOM_SEC]. */
     const val MIN_CUSTOM_SEC = 5
-    const val MAX_CUSTOM_SEC = 3600
+    const val MAX_CUSTOM_SEC = 300 // ROUND 95: was 3600 — recordings past ~64 MB can never send; 5 min keeps captures sendable
 
     /** True when a recording at [elapsedSec] has reached its limit. */
     fun shouldAutoStop(elapsedSec: Int, limitSec: Int?): Boolean =
@@ -711,8 +711,15 @@ fun CameraCaptureOverlay(
     // (Re)bind on provider / preview surface / lens / mode change.
     // Per mode: Preview + ImageCapture (photo) or Preview +
     // VideoCapture (video) — never ImageAnalysis (Round-83 law).
-    LaunchedEffect(provider, previewView, frontLens, mode) {
+    // ROUND 95: the confirm screen must not keep the sensor live —
+    // unbind while a capture awaits Retake/Use; clearing pending
+    // (Retake) re-runs this effect and rebinds.
+    LaunchedEffect(provider, previewView, frontLens, mode, pending, pendingVideo) {
         val p = provider ?: return@LaunchedEffect
+        if (pending != null || pendingVideo != null) {
+            runCatching { p.unbindAll() }
+            return@LaunchedEffect
+        }
         val pv = previewView ?: return@LaunchedEffect
         runCatching {
             val preview = Preview.Builder().build()

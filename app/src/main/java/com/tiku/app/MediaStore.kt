@@ -145,13 +145,26 @@ object MediaSaver {
                 put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
                 put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,
                     android.os.Environment.DIRECTORY_PICTURES + "/Tiku")
+                // ROUND 95: pending until fully written; failure
+                // deletes the entry (no orphan/partial gallery file).
+                put(android.provider.MediaStore.Images.Media.IS_PENDING, 1)
             }
             val uri = ctx.contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 ?: return false
-            ctx.contentResolver.openOutputStream(uri)?.use { out ->
-                bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
-            } ?: return false
-            true
+            try {
+                ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                    if (!bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
+                        throw IllegalStateException("jpeg encode failed")
+                    }
+                } ?: throw IllegalStateException("output stream unavailable")
+                ctx.contentResolver.update(uri, android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Images.Media.IS_PENDING, 0)
+                }, null, null)
+                true
+            } catch (e: Exception) {
+                ctx.contentResolver.delete(uri, null, null)
+                false
+            }
         } else {
             val dir = java.io.File(ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES), "Tiku").apply { mkdirs() }
             java.io.File(dir, name).outputStream().use { out -> bmp.compress(Bitmap.CompressFormat.JPEG, 92, out) }
@@ -166,11 +179,21 @@ object MediaSaver {
                 put(android.provider.MediaStore.Audio.Media.MIME_TYPE, mime)
                 put(android.provider.MediaStore.Audio.Media.RELATIVE_PATH,
                     android.os.Environment.DIRECTORY_MUSIC + "/Tiku")
+                put(android.provider.MediaStore.Audio.Media.IS_PENDING, 1)
             }
             val uri = ctx.contentResolver.insert(android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
                 ?: return false
-            ctx.contentResolver.openOutputStream(uri)?.use { out -> src.inputStream().use { it.copyTo(out) } } ?: return false
-            true
+            try {
+                ctx.contentResolver.openOutputStream(uri)?.use { out -> src.inputStream().use { it.copyTo(out) } }
+                    ?: throw IllegalStateException("output stream unavailable")
+                ctx.contentResolver.update(uri, android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Audio.Media.IS_PENDING, 0)
+                }, null, null)
+                true
+            } catch (e: Exception) {
+                ctx.contentResolver.delete(uri, null, null)
+                false
+            }
         } else {
             val dir = java.io.File(ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_MUSIC), "Tiku").apply { mkdirs() }
             src.copyTo(java.io.File(dir, name), overwrite = true)
@@ -233,11 +256,21 @@ object MediaSaver {
                 put(android.provider.MediaStore.Video.Media.MIME_TYPE, mime)
                 put(android.provider.MediaStore.Video.Media.RELATIVE_PATH,
                     android.os.Environment.DIRECTORY_MOVIES + "/Tiku")
+                put(android.provider.MediaStore.Video.Media.IS_PENDING, 1)
             }
             val uri = ctx.contentResolver.insert(android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
                 ?: return false
-            ctx.contentResolver.openOutputStream(uri)?.use { out -> src.inputStream().use { it.copyTo(out) } } ?: return false
-            true
+            try {
+                ctx.contentResolver.openOutputStream(uri)?.use { out -> src.inputStream().use { it.copyTo(out) } }
+                    ?: throw IllegalStateException("output stream unavailable")
+                ctx.contentResolver.update(uri, android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Video.Media.IS_PENDING, 0)
+                }, null, null)
+                true
+            } catch (e: Exception) {
+                ctx.contentResolver.delete(uri, null, null)
+                false
+            }
         } else {
             val dir = java.io.File(ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES), "Tiku").apply { mkdirs() }
             src.copyTo(java.io.File(dir, name), overwrite = true)

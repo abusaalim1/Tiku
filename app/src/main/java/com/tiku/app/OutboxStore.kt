@@ -127,7 +127,11 @@ object OutboxStore {
         if (p != null) {
             val e = p.edit()
             if (raw.isEmpty()) e.remove(KEY) else e.putString(KEY, raw)
-            e.apply()
+            // ROUND 95: commit(), not apply() — the outbox exists to
+            // survive process death right after staging; an async
+            // flush lost on kill loses the send (or the remove(),
+            // resurrecting a landed send on the next drain).
+            e.commit()
         }
         synchronized(mem) {
             if (raw.isEmpty()) mem.remove(KEY) else mem[KEY] = raw
@@ -164,6 +168,9 @@ object OutboxStore {
             val arr = JSONArray(raw)
             val out = ArrayList<PendingSend>(arr.length())
             for (i in 0 until arr.length()) {
+                // ROUND 95: per-entry guard — one malformed entry must
+                // not discard the whole outbox.
+                runCatching {
                 val o = arr.getJSONObject(i)
                 val ampsArr = o.optJSONArray("amps")
                 out += PendingSend(
@@ -183,6 +190,7 @@ object OutboxStore {
                     vo = if (o.has("vo")) o.getInt("vo") else null,
                     gameTitle = o.optString("gt", ""),
                 )
+                }
             }
             out
         }.getOrDefault(emptyList())
@@ -251,7 +259,11 @@ object OutboxStore {
         if (p != null) {
             val e = p.edit()
             if (raw.isEmpty()) e.remove(OWED_KEY) else e.putString(OWED_KEY, raw)
-            e.apply()
+            // ROUND 95: commit(), not apply() — the outbox exists to
+            // survive process death right after staging; an async
+            // flush lost on kill loses the send (or the remove(),
+            // resurrecting a landed send on the next drain).
+            e.commit()
         }
         synchronized(mem) {
             if (raw.isEmpty()) mem.remove(OWED_KEY) else mem[OWED_KEY] = raw
@@ -280,6 +292,7 @@ object OutboxStore {
             val arr = JSONArray(raw)
             val out = ArrayList<OwedNotify>(arr.length())
             for (i in 0 until arr.length()) {
+                runCatching {
                 val o = arr.getJSONObject(i)
                 out += OwedNotify(
                     msgId = o.getString("id"),
@@ -290,6 +303,7 @@ object OutboxStore {
                     iv = if (o.has("iv")) o.getString("iv") else null,
                     queuedAtMs = o.optLong("at", 0L),
                 )
+                }
             }
             out
         }.getOrDefault(emptyList())

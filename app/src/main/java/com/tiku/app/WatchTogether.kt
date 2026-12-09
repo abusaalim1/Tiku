@@ -59,6 +59,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.delay
@@ -481,6 +484,12 @@ object WatchPartyStore {
     fun unwatch(chatId: String) {
         regs.remove(chatId)?.remove()
         watched.remove(chatId)
+        // ROUND 95: the stale session must not survive unwatch —
+        // re-entering the chat (or re-keying to a new invite) read
+        // the OLD session (banner, card, pane) until the new
+        // listener's first snapshot landed. A staged preview
+        // session is the harness's, not the listener's: leave it.
+        if (chatId !in previewStaged) flows[chatId]?.value = null
     }
 
     /** Test / preview seam: set the session directly (PreviewRepo
@@ -538,6 +547,9 @@ internal class WatchPlayerBridge(
 }
 
 internal fun destroyWatchWebView(wv: WebView) {
+    // ROUND 95: drop the native bridge BEFORE teardown — a page
+    // script racing destroy must not call into a dead pane.
+    runCatching { wv.removeJavascriptInterface("TikuWatchNative") }
     runCatching { wv.stopLoading() }
     runCatching { wv.loadUrl("about:blank") }
     (wv.parent as? ViewGroup)?.removeView(wv)
@@ -562,6 +574,9 @@ internal fun buildWatchYouTubeWebView(
     html: String,
     bridge: WatchPlayerBridge,
     onLoadError: (() -> Unit)? = null,
+    // ROUND 95: embed controls only for the host (scrubbing is his
+    // drive input); the guest gets none, so they cannot desync.
+    showControls: Boolean = false,
 ): WebView {
     val wv = WebView(ctx)
     wv.settings.apply {
@@ -604,7 +619,8 @@ internal fun buildWatchYouTubeWebView(
     }
     wv.loadDataWithBaseURL(
         "https://www.youtube.com/",
-        html.replace("__VIDEO_ID__", videoId),
+        html.replace("__VIDEO_ID__", videoId)
+            .replace("__CONTROLS__", if (showControls) "1" else "0"),
         "text/html", "utf-8", null,
     )
     return wv
@@ -685,26 +701,67 @@ private fun WatchWebViewHost(
     // session stays a YouTube session; only this pane's surface
     // switches, per device — the peer's pane is untouched.
     browserUrl: String? = null,
+    showControls: Boolean = false,
 ) {
     val ctx = LocalContext.current
+    // ROUND 95: this attempt's callbacks die with the view — a
+    // page-finished / load-error from a superseded attempt must
+    // not mark the NEW attempt loaded/failed.
+    val alive = remember(msg.id, webAttempt, browserUrl) {
+        object { @Volatile var v: Boolean = true }
+    }
     val webView = remember(msg.id, webAttempt, browserUrl) {
+        val page: (String, String, Boolean) -> Unit =
+            { t, u, b -> if (alive.v) onPage(t, u, b) }
+        val loadError: () -> Unit = { if (alive.v) onLoadError() }
         (if (browserUrl != null) {
-            buildWatchBrowserWebView(ctx, browserUrl, onPage, onLoadError)
+            buildWatchBrowserWebView(ctx, browserUrl, page, loadError)
         } else if (msg.wpKind == "youtube") {
             buildWatchYouTubeWebView(
-                ctx, msg.wpVideoId, ytHtml ?: "", bridge, onLoadError,
+                ctx, msg.wpVideoId, ytHtml ?: "", bridge, loadError,
+                showControls = showControls,
             )
         } else {
-            buildWatchBrowserWebView(ctx, msg.wpUrl, onPage, onLoadError)
+            buildWatchBrowserWebView(ctx, msg.wpUrl, page, loadError)
         }).also { wvHolder.value = it }
     }
     DisposableEffect(msg.id, webAttempt, browserUrl) {
-        onDispose { destroyWatchWebView(webView) }
+        onDispose {
+            alive.v = false
+            // ROUND 95: never leave wvHolder pointing at a destroyed
+            // view (sync/controls would evaluate JS into a corpse).
+            if (wvHolder.value === webView) wvHolder.value = null
+            destroyWatchWebView(webView)
+        }
     }
     AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
 }
 
 // ================= THE WATCH PANE (player/browser on top of the chat) =================
+
+/** ROUND 95 — peer-supplied invite fields are validated at pane
+ *  entry, before anything loads. wpVid/wpUrl arrive from the
+ *  peer's message doc unvalidated (engine decode copies them
+ *  verbatim): a crafted wpVid was substituted straight into the
+ *  player page's JS string (injection into the youtube.com-base
+ *  page, bridge included), and a crafted wpUrl (javascript:,
+ *  intent:, file:…) was handed to loadUrl (scheme escape out of
+ *  the in-app browser). Rules: a youtube invite needs a real
+ *  11-char video id (or a wpUrl that parses to one); a web invite
+ *  must re-parse as an http(s) URL and loads the PARSED url, never
+ *  the raw string. Anything else returns null — the pane refuses
+ *  to load it and shows the invalid-link error instead. */
+internal fun validatedWatchMsg(msg: TikuMessage): TikuMessage? = when (msg.wpKind) {
+    "youtube" -> when {
+        WatchSync.isVideoId(msg.wpVideoId) -> msg
+        else -> WatchSync.parseUrl(msg.wpUrl)
+            ?.takeIf { it.kind == WatchSync.Kind.YOUTUBE && it.videoId != null }
+            ?.let { msg.copy(wpVideoId = it.videoId!!, wpUrl = it.url) }
+    }
+    "web" -> WatchSync.parseUrl(msg.wpUrl)
+        ?.let { msg.copy(wpUrl = it.url, wpVideoId = "") }
+    else -> null
+}
 
 /** The watch pane: video/browser on top, the SAME chat thread +
  *  composer below it (it is a child of the chat's own header column
@@ -733,50 +790,78 @@ fun WatchTogetherPane(
     modifier: Modifier = Modifier,
 ) {
     val isHost = role == "host"
-    val isYouTube = msg.wpKind == "youtube"
+    // ROUND 95: validate the peer-supplied invite fields before
+    // anything loads (see validatedWatchMsg). An invalid invite
+    // loads NOTHING: the surface shows the invalid-link error and
+    // the WebView host is never composed for it.
+    val safeMsg = remember(msg.id, msg.wpKind, msg.wpVideoId, msg.wpUrl) {
+        validatedWatchMsg(msg)
+    }
+    val linkValid = safeMsg != null
+    val paneMsg = safeMsg ?: msg.copy(wpVideoId = "", wpUrl = "")
+    val isYouTube = paneMsg.wpKind == "youtube"
     val ctx = LocalContext.current
     val sessionNow by rememberUpdatedState(session)
-    val wvHolder = remember(msg.id) { mutableStateOf<WebView?>(null) }
-    var playerReady by remember(msg.id) { mutableStateOf(false) }
-    var playerPlaying by remember(msg.id) { mutableStateOf(false) }
-    var playerPos by remember(msg.id) { mutableStateOf(0.0) }
-    var playerDur by remember(msg.id) { mutableStateOf(0.0) }
+    val wvHolder = remember(paneMsg.id) { mutableStateOf<WebView?>(null) }
+    var webAttempt by remember(paneMsg.id) { mutableIntStateOf(0) }
+    // ROUND 95: player state is keyed by attempt too — Retry used
+    // to keep playerReady/playerPlaying/position from the dead
+    // attempt, so the loading overlay never showed, the load
+    // deadline never fired, and sync trusted a corpse's position.
+    var playerReady by remember(paneMsg.id, webAttempt) { mutableStateOf(false) }
+    var playerPlaying by remember(paneMsg.id, webAttempt) { mutableStateOf(false) }
+    var playerPos by remember(paneMsg.id, webAttempt) { mutableStateOf(0.0) }
+    var playerDur by remember(paneMsg.id, webAttempt) { mutableStateOf(0.0) }
     // ROUND 90: the harness can stage a player error through
     // WatchPaneStaging (production never sets it — both inits are
     // the plain R89 values there).
-    var loadFailed by remember(msg.id) {
+    var loadFailed by remember(paneMsg.id) {
         mutableStateOf(WatchPaneStaging.errorCode != null)
     }
     // ROUND 89: WHICH failure (YT code, or -1 = the player never
     // loaded — script stall / deadline). Drives the plain-words
     // error line; null = no error.
-    var playerErrorCode by remember(msg.id) {
+    var playerErrorCode by remember(paneMsg.id) {
         mutableStateOf(WatchPaneStaging.errorCode)
     }
-    var webAttempt by remember(msg.id) { mutableIntStateOf(0) }
     // ROUND 90: this pane is showing the watch page in the in-app
     // browser instead of the embed (the embed was refused —
     // 101/150/152). Local to this pane: the session, the sync and
     // the peer's pane are all untouched; playback here is NOT
     // synced and the header says so.
-    var browserFallback by remember(msg.id) { mutableStateOf(false) }
+    var browserFallback by remember(paneMsg.id) { mutableStateOf(false) }
     val inBrowser = !isYouTube || browserFallback
     // ROUND 89: the web pane's own loaded flag — the loading overlay
     // ("Loading page…") shows until the first onPageFinished.
-    var pageLoaded by remember(msg.id, webAttempt) { mutableStateOf(false) }
-    var pageTitle by remember(msg.id) { mutableStateOf("") }
-    var pageUrl by remember(msg.id) { mutableStateOf(msg.wpUrl) }
-    var canGoBack by remember(msg.id) { mutableStateOf(false) }
-    var nowMs by remember(msg.id) { mutableLongStateOf(System.currentTimeMillis()) }
+    var pageLoaded by remember(paneMsg.id, webAttempt) { mutableStateOf(false) }
+    // ROUND 95: browser chrome resets per attempt too (a retry
+    // must not show the dead attempt's title/URL/back state).
+    var pageTitle by remember(paneMsg.id, webAttempt) { mutableStateOf("") }
+    var pageUrl by remember(paneMsg.id, webAttempt) { mutableStateOf(paneMsg.wpUrl) }
+    var canGoBack by remember(paneMsg.id, webAttempt) { mutableStateOf(false) }
+    var nowMs by remember(paneMsg.id) { mutableLongStateOf(System.currentTimeMillis()) }
     val playerPosNow by rememberUpdatedState(playerPos)
     val playerPlayingNow by rememberUpdatedState(playerPlaying)
     /** JS-thread holders: the bridge writes here, the main thread reads. */
-    val lastPos = remember(msg.id) { object { @Volatile var v: Double = 0.0 } }
-    val lastSent = remember(msg.id) {
+    val lastPos = remember(paneMsg.id) { object { @Volatile var v: Double = 0.0 } }
+    // ROUND 95: host watermark + guest catch-up reset per attempt
+    // (a stale watermark false-fires the seek detector on retry;
+    // a stale caughtUp skips the re-join jump).
+    val lastSent = remember(paneMsg.id, webAttempt) {
         object { @Volatile var pos: Double = 0.0; @Volatile var atMs: Long = 0L }
     }
-    val caughtUp = remember(msg.id) { mutableStateOf(false) }
-    val endedByMe = remember(msg.id) { mutableStateOf(false) }
+    val caughtUp = remember(paneMsg.id, webAttempt) { mutableStateOf(false) }
+    /** ROUND 95: last guest drift-seek time — the seek cooldown. */
+    val lastGuestSeekMs = remember(paneMsg.id) {
+        object { @Volatile var v: Long = 0L }
+    }
+    /** ROUND 95: false once the pane leaves composition — bridge
+     *  callbacks racing dispose must not touch a dead pane. */
+    val paneAlive = remember(paneMsg.id) {
+        object { @Volatile var v: Boolean = true }
+    }
+    val webAttemptNow by rememberUpdatedState(webAttempt)
+    val endedByMe = remember(paneMsg.id) { mutableStateOf(false) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     fun postOnMain(fn: () -> Unit) {
         mainHandler.post { runCatching { fn() } }
@@ -784,13 +869,13 @@ fun WatchTogetherPane(
 
     // The player page: the local asset, re-read on retry. A missing
     // asset is a load failure with a retry, never a blank pane.
-    val ytHtml = remember(msg.id, webAttempt) {
+    val ytHtml = remember(paneMsg.id, webAttempt) {
         if (!isYouTube) null
         else runCatching {
             ctx.assets.open("watch/youtube_player.html").bufferedReader().readText()
         }.getOrNull()
     }
-    LaunchedEffect(msg.id, webAttempt) {
+    LaunchedEffect(paneMsg.id, webAttempt) {
         if (isYouTube && ytHtml == null) {
             loadFailed = true
             playerErrorCode = -1
@@ -799,12 +884,12 @@ fun WatchTogetherPane(
 
     // ROUND 89 — LOAD DEADLINE (the app-side half of the watchdog):
     // if the player still isn't ready 15 s after this attempt started,
-    // the load has stalled (the JS watchdog in youtube_player.html
-    // fires first at 10 s when the page itself runs; this covers the
-    // cases where even that never runs). A stalled load becomes a
+    // the load has stalled (ROUND 95: the JS watchdog in
+    // youtube_player.html is aligned to the same 15 s; this covers
+    // the cases where even that never runs). A stalled load becomes a
     // visible error + Retry — never a black pane forever. A fresh
     // attempt (Retry) restarts the deadline with it.
-    LaunchedEffect(msg.id, webAttempt) {
+    LaunchedEffect(paneMsg.id, webAttempt) {
         delay(WatchPlayerFrame.LOAD_TIMEOUT_MS)
         // ROUND 90: which load the deadline watches follows the
         // surface — the embed's ready flag, or the browser's first
@@ -822,9 +907,9 @@ fun WatchTogetherPane(
     // join that had already happened. Idempotent (sets true); the
     // host is already joined at creation, so this is a harmless
     // re-assert for them.
-    LaunchedEffect(msg.id) {
+    LaunchedEffect(paneMsg.id) {
         if (myUid.isNotEmpty()) {
-            FirebaseEngine.markWatchJoined(chatId, msg.id, myUid)
+            FirebaseEngine.markWatchJoined(chatId, paneMsg.id, myUid)
         }
     }
 
@@ -834,19 +919,35 @@ fun WatchTogetherPane(
         if (!isHost) return
         lastSent.pos = pos
         lastSent.atMs = System.currentTimeMillis()
-        FirebaseEngine.writeWatchParty(chatId, msg.id, state, pos, hostLeft = false)
+        FirebaseEngine.writeWatchParty(chatId, paneMsg.id, state, pos, hostLeft = false)
+    }
+
+    /** ROUND 95: guest drift-seek with a ~3 s cooldown. A seek
+     *  takes time to land (buffering); without the cooldown every
+     *  1 s tick / snapshot during that window saw the same drift
+     *  and re-seeked, restarting the buffer forever. */
+    fun guestSeek(wv: WebView, target: Double) {
+        val now = System.currentTimeMillis()
+        if (now - lastGuestSeekMs.v < 3_000L) return
+        lastGuestSeekMs.v = now
+        wv.evaluateJavascript("window.__tikuSeek($target)", null)
     }
 
     /** Guest-only: bring this phone's player to the host's state. */
     fun syncGuestToSession(s: WatchSession) {
         val wv = wvHolder.value ?: return
         if (!s.isYouTube) return
+        // ROUND 95: an ended session pauses the guest — before, the
+        // "ended" state fell through the when below and the guest
+        // kept playing a session the host had ended.
+        if (s.state == "ended") {
+            wv.evaluateJavascript("window.__tikuPause()", null)
+            return
+        }
         val target = WatchSync.correctedPosition(
             s.state, s.positionSec, s.updatedAtMs, System.currentTimeMillis(),
         )
-        if (WatchSync.shouldSeek(playerPosNow, target)) {
-            wv.evaluateJavascript("window.__tikuSeek($target)", null)
-        }
+        if (WatchSync.shouldSeek(playerPosNow, target)) guestSeek(wv, target)
         when (s.state) {
             "playing" -> if (!playerPlayingNow) {
                 wv.evaluateJavascript("window.__tikuPlay()", null)
@@ -857,10 +958,17 @@ fun WatchTogetherPane(
         }
     }
 
-    val bridge = remember(msg.id, webAttempt) {
+    val bridge = remember(paneMsg.id, webAttempt) {
+        // ROUND 95: generation token — this bridge belongs to ONE
+        // attempt of ONE pane. Callbacks from a superseded attempt
+        // (or racing pane dispose) no-op instead of writing the
+        // new attempt's player state.
+        val attempt = webAttempt
+        fun live(): Boolean = paneAlive.v && attempt == webAttemptNow
         WatchPlayerBridge(
             onReadyFn = { dur ->
                 postOnMain {
+                    if (!live()) return@postOnMain
                     playerReady = true
                     playerDur = dur
                     val s = sessionNow ?: return@postOnMain
@@ -869,17 +977,30 @@ fun WatchTogetherPane(
                         s.state, s.positionSec, s.updatedAtMs, System.currentTimeMillis(),
                     )
                     if (isHost) {
-                        // Re-opened mid-session: resume where the host left it.
+                        // ROUND 95: re-opened mid-session, seek to the
+                        // corrected position WHATEVER the state — a
+                        // paused session used to restart the host at
+                        // 0 (only "playing" seeked), and pressing
+                        // play then published position ~0 to the
+                        // guest. Play only if playing; pause after a
+                        // paused seek so seekTo can't autoplay and
+                        // republish "playing" on its own.
                         if (s.state == "playing") {
                             wvHolder.value?.evaluateJavascript(
                                 "window.__tikuSeek($target); window.__tikuPlay();", null,
                             )
+                        } else if (s.state != "ended") {
+                            wvHolder.value?.evaluateJavascript(
+                                "window.__tikuSeek($target); window.__tikuPause();", null,
+                            )
                         }
                     } else if (!caughtUp.value) {
                         // Late join: jump to the host's position once.
-                        wvHolder.value?.evaluateJavascript("window.__tikuSeek($target)", null)
+                        wvHolder.value?.let { guestSeek(it, target) }
                         if (s.state == "playing") {
                             wvHolder.value?.evaluateJavascript("window.__tikuPlay()", null)
+                        } else {
+                            wvHolder.value?.evaluateJavascript("window.__tikuPause()", null)
                         }
                         caughtUp.value = true
                     } else {
@@ -889,10 +1010,36 @@ fun WatchTogetherPane(
             },
             onPlayerStateFn = { state, pos ->
                 postOnMain {
+                    if (!live()) return@postOnMain
                     playerPos = pos
                     lastPos.v = pos
                     playerPlaying = state == 1
-                    if (!isHost) return@postOnMain
+                    if (!isHost) {
+                        // ROUND 95: guest correction on the state
+                        // change itself — if this player started
+                        // playing while the host session is paused /
+                        // waiting / ended, pause it back (and seek
+                        // to the host position if it drifted). No
+                        // new snapshot arrives to trigger sync, so
+                        // without this the guest played on alone.
+                        val s = sessionNow
+                        if (state == 1 && s != null && s.isYouTube &&
+                            s.state != "playing"
+                        ) {
+                            val wv = wvHolder.value
+                            if (wv != null) {
+                                val target = WatchSync.correctedPosition(
+                                    s.state, s.positionSec, s.updatedAtMs,
+                                    System.currentTimeMillis(),
+                                )
+                                if (s.state != "ended" &&
+                                    WatchSync.shouldSeek(pos, target)
+                                ) guestSeek(wv, target)
+                                wv.evaluateJavascript("window.__tikuPause()", null)
+                            }
+                        }
+                        return@postOnMain
+                    }
                     val mapped = when (state) {
                         1 -> "playing"
                         // 0 = the video finished: park it paused at the end.
@@ -906,6 +1053,7 @@ fun WatchTogetherPane(
             },
             onTickFn = { pos ->
                 postOnMain {
+                    if (!live()) return@postOnMain
                     playerPos = pos
                     lastPos.v = pos
                     val s = sessionNow ?: return@postOnMain
@@ -921,18 +1069,32 @@ fun WatchTogetherPane(
                             hostPublish("playing", pos)
                         }
                     } else {
-                        if (s.state != "playing") return@postOnMain
                         val target = WatchSync.correctedPosition(
                             s.state, s.positionSec, s.updatedAtMs, System.currentTimeMillis(),
                         )
-                        if (WatchSync.shouldSeek(pos, target)) {
-                            wvHolder.value?.evaluateJavascript("window.__tikuSeek($target)", null)
+                        if (s.state == "playing") {
+                            if (WatchSync.shouldSeek(pos, target)) {
+                                wvHolder.value?.let { guestSeek(it, target) }
+                            }
+                        } else {
+                            // ROUND 95: a tick means this guest's
+                            // position is MOVING while the host is
+                            // paused / waiting / ended — correct it
+                            // (seek back if drifted, then pause)
+                            // instead of ignoring ticks until the
+                            // host plays again.
+                            val wv = wvHolder.value ?: return@postOnMain
+                            if (s.state != "ended" &&
+                                WatchSync.shouldSeek(pos, target)
+                            ) guestSeek(wv, target)
+                            wv.evaluateJavascript("window.__tikuPause()", null)
                         }
                     }
                 }
             },
             onErrorFn = { code ->
                 postOnMain {
+                    if (!live()) return@postOnMain
                     playerErrorCode = code
                     loadFailed = true
                 }
@@ -956,7 +1118,7 @@ fun WatchTogetherPane(
     // "Waiting for host…" needs a clock, but only one single-shot
     // delay per snapshot: once the grace has elapsed the line is
     // stable, so nothing keeps ticking.
-    LaunchedEffect(msg.id, session?.state, session?.updatedAtMs) {
+    LaunchedEffect(paneMsg.id, session?.state, session?.updatedAtMs) {
         if (isHost) return@LaunchedEffect
         val s = sessionNow ?: return@LaunchedEffect
         if (s.state != "playing") return@LaunchedEffect
@@ -970,22 +1132,59 @@ fun WatchTogetherPane(
         nowMs = System.currentTimeMillis()
     }
 
+    // ROUND 95 — NO BACKGROUND PLAYBACK: backgrounding the app
+    // (ON_PAUSE) pauses this phone's player and pauses the
+    // WebView itself; before, audio kept playing from the
+    // background. The host also publishes "paused" so the guest
+    // pauses with them (never overwriting an ended session).
+    // ON_RESUME un-pauses the WebView and re-syncs the guest via
+    // the existing sync path; the host stays paused until they
+    // press play again, exactly like a manual pause.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, paneMsg.id, isHost, webAttempt) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    wvHolder.value?.let { wv ->
+                        wv.evaluateJavascript("window.__tikuPause()", null)
+                        runCatching { wv.onPause() }
+                    }
+                    playerPlaying = false
+                    if (isHost && !endedByMe.value &&
+                        sessionNow?.state == "playing"
+                    ) {
+                        hostPublish("paused", lastPos.v)
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    wvHolder.value?.let { wv -> runCatching { wv.onResume() } }
+                    val s = sessionNow
+                    if (!isHost && s != null) syncGuestToSession(s)
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     // Leaving the pane: host parks the session paused ("Host left —
     // session paused" for the guest); a guest only clears their
     // joined flag. The WebView itself dies with its host (below),
     // so no audio keeps playing after the screen closes. The End
     // button sets endedByMe first, so closing after an explicit End
     // never overwrites "ended" with "paused".
-    DisposableEffect(msg.id) {
+    DisposableEffect(paneMsg.id) {
         onDispose {
+            paneAlive.v = false
             val s = WatchPartyStore.current(chatId)
             if (isHost) {
                 if (!endedByMe.value && s != null && s.active) {
-                    FirebaseEngine.hostLeaveWatchParty(chatId, msg.id, lastPos.v)
+                    FirebaseEngine.hostLeaveWatchParty(chatId, paneMsg.id, lastPos.v)
                 }
             } else {
                 if (myUid.isNotEmpty()) {
-                    FirebaseEngine.markWatchLeft(chatId, msg.id, myUid)
+                    FirebaseEngine.markWatchLeft(chatId, paneMsg.id, myUid)
                 }
             }
         }
@@ -1052,7 +1251,7 @@ fun WatchTogetherPane(
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    watchDisplayTitle(msg),
+                    watchDisplayTitle(paneMsg),
                     color = Color.White, fontSize = 14.5.sp,
                     fontWeight = FontWeight.SemiBold, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, fontFamily = InterTight,
@@ -1074,7 +1273,7 @@ fun WatchTogetherPane(
                             indication = null,
                         ) {
                             endedByMe.value = true
-                            FirebaseEngine.endWatchParty(chatId, msg.id)
+                            FirebaseEngine.endWatchParty(chatId, paneMsg.id)
                             onClose()
                         }
                         .padding(horizontal = 8.dp, vertical = 6.dp),
@@ -1104,7 +1303,9 @@ fun WatchTogetherPane(
             // own text in the harness (shot 133 caught the overlap).
             // The loading overlay below is the only pre-ready state
             // now, and it sits ABOVE the view where it can be seen.
-            if (loadFailed) {
+            // ROUND 95: an invalid invite (linkValid false) shows
+            // this error surface and NEVER composes the WebView.
+            if (loadFailed || !linkValid) {
                 Column(
                     Modifier.fillMaxSize().background(Color.Black)
                         .padding(24.dp),
@@ -1115,15 +1316,21 @@ fun WatchTogetherPane(
                         // ROUND 90: the copy follows the SURFACE —
                         // in the browser fallback a failed page is a
                         // page failure, not a player failure.
-                        if (!inBrowser) watchPlayerErrorTitle(playerErrorCode ?: -1)
-                        else "This page couldn't load.",
+                        when {
+                            !linkValid -> "This link isn't valid."
+                            !inBrowser -> watchPlayerErrorTitle(playerErrorCode ?: -1)
+                            else -> "This page couldn't load."
+                        },
                         color = Color.White, fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold, fontFamily = InterTight,
                     )
                     Spacer(Modifier.size(6.dp))
                     Text(
-                        if (!inBrowser) watchPlayerErrorHint(playerErrorCode ?: -1)
-                        else "Check your connection and try again.",
+                        when {
+                            !linkValid -> "Ask your partner to share it again."
+                            !inBrowser -> watchPlayerErrorHint(playerErrorCode ?: -1)
+                            else -> "Check your connection and try again."
+                        },
                         color = WatchSub, fontSize = 12.5.sp, fontFamily = PoppinsFamily,
                     )
                     Spacer(Modifier.size(14.dp))
@@ -1132,7 +1339,10 @@ fun WatchTogetherPane(
                     // on retry — its button opens the same video's
                     // watch page in the in-app browser instead.
                     // Anything else keeps the R89 retry.
-                    if (isYouTube && watchErrorOffersBrowser(playerErrorCode ?: -1)) {
+                    if (!linkValid) {
+                        // ROUND 95: no retry/browser action can fix an
+                        // invalid invite — offer none.
+                    } else if (isYouTube && watchErrorOffersBrowser(playerErrorCode ?: -1)) {
                         Box(
                             Modifier.clip(RoundedCornerShape(20.dp)).background(WatchRose)
                                 .clickable(
@@ -1179,7 +1389,7 @@ fun WatchTogetherPane(
             } else {
                 key(webAttempt) {
                     WatchWebViewHost(
-                        msg = msg, ytHtml = ytHtml, bridge = bridge,
+                        msg = paneMsg, ytHtml = ytHtml, bridge = bridge,
                         wvHolder = wvHolder, webAttempt = webAttempt,
                         onPage = { title, url, back ->
                             pageTitle = title
@@ -1191,8 +1401,9 @@ fun WatchTogetherPane(
                         // ROUND 90: the embed-refused fallback —
                         // the same video's watch page, in-app.
                         browserUrl = if (browserFallback) {
-                            youtubeWatchUrl(msg.wpVideoId)
+                            youtubeWatchUrl(paneMsg.wpVideoId)
                         } else null,
+                        showControls = isHost,
                     )
                 }
             }
@@ -1207,7 +1418,7 @@ fun WatchTogetherPane(
             // (web). Under the harness the player never reports
             // ready, so the loading state is what the shots show —
             // which is the honest picture there.
-            if (!loadFailed && ((!inBrowser && !playerReady) || (inBrowser && !pageLoaded))) {
+            if (linkValid && !loadFailed && ((!inBrowser && !playerReady) || (inBrowser && !pageLoaded))) {
                 Column(
                     Modifier.fillMaxSize(),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -1327,7 +1538,7 @@ fun WatchTogetherPane(
                 }
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    (pageTitle.ifBlank { null } ?: pageUrl).ifBlank { msg.wpUrl },
+                    (pageTitle.ifBlank { null } ?: pageUrl).ifBlank { paneMsg.wpUrl },
                     color = Color.White, fontSize = 12.5.sp, maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f), fontFamily = PoppinsFamily,

@@ -69,7 +69,7 @@ object DraftStore {
         if (p != null) {
             val e = p.edit()
             if (text.isEmpty()) e.remove(slot) else e.putString(slot, text)
-            e.apply()
+            e.commit() // ROUND 95: draft must survive process death, as claimed
         }
         synchronized(mem) {
             if (text.isEmpty()) mem.remove(slot) else mem[slot] = text

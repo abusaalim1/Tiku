@@ -59,6 +59,10 @@ object Crypto {
         KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(bytes))
 
     // ---------- Android Keystore master key (device binding) ----------
+    // ROUND 95: synchronized — two concurrent first calls could both
+    // generate, the second overwriting the alias and orphaning blobs
+    // wrapped under the first key.
+    @Synchronized
     private fun masterKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (ks.getKey(MASTER_ALIAS, null) as? SecretKey)?.let { return it }

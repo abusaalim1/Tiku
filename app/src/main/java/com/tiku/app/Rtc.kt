@@ -262,6 +262,18 @@ class RtcSession(
     private var statsStarted = false
     private var videoCapturer: CameraVideoCapturer? = null
     private var captureHelper: SurfaceTextureHelper? = null
+    /** ROUND 95: true only while the capturer is actually capturing —
+     *  it starts lazily on the first camera-on and stops on
+     *  camera-off, so a camera-default-OFF call never opens the
+     *  camera (privacy light, battery) for a track nobody sees. */
+    private var capturing = false
+    /** ROUND 95: each sink + the exact track it was bound to —
+     *  unbind must remove the sink from THAT track, not from
+     *  whatever track is current when the view goes away (the
+     *  remote track is replaced when it (re)arrives). Identity
+     *  maps: a renderer is a view, equality is identity. */
+    private val localSinks = java.util.IdentityHashMap<SurfaceViewRenderer, VideoTrack?>()
+    private val remoteSinks = java.util.IdentityHashMap<SurfaceViewRenderer, VideoTrack?>()
     // [cameraPref] is the camera on/off the user asked for.
     private var cameraPref = cameraOn
     /** ROUND 47: the camera on/off the video track currently obeys
@@ -374,7 +386,10 @@ class RtcSession(
             // 1280x720 that is benign: the size is a near-universal
             // front-camera format, and startCapture does not fail for
             // a lower-capability camera either way.
-            runCatching { capturer.startCapture(CAMERA_CAPTURE_WIDTH, CAMERA_CAPTURE_HEIGHT, CAMERA_CAPTURE_FPS) }
+            // ROUND 95: capture starts ONLY if the camera starts on;
+            // camera-default-OFF leaves the capturer idle until the
+            // first camera-on toggle (setCameraEnabled).
+            if (cameraOn) startCapturing()
             videoTrack?.setEnabled(cameraOn)
         } else {
             videoTrack?.setEnabled(false)
@@ -689,8 +704,32 @@ class RtcSession(
         if (applyNow) runCatching { pc?.addIceCandidate(c) }
     }
     fun setMicEnabled(on: Boolean) { runCatching { audioTrack?.setEnabled(on) } }
+
+    /** ROUND 95: lazy capturer start/stop, paired with the camera
+     *  toggle. Idempotent; a session with no capturer (audio call)
+     *  is a no-op both ways. */
+    private fun startCapturing() {
+        val capturer = videoCapturer ?: return
+        if (capturing || disposed) return
+        capturing = true
+        runCatching {
+            capturer.startCapture(CAMERA_CAPTURE_WIDTH, CAMERA_CAPTURE_HEIGHT, CAMERA_CAPTURE_FPS)
+        }
+    }
+
+    private fun stopCapturing() {
+        if (!capturing) return
+        capturing = false
+        runCatching { videoCapturer?.stopCapture() }
+    }
+
     fun setCameraEnabled(on: Boolean) {
         cameraPref = on
+        // ROUND 95: camera-on starts the capturer (first time, or
+        // again after an off); camera-off stops it outright instead
+        // of merely disabling the track while the camera keeps
+        // running unseen.
+        if (on) startCapturing() else stopCapturing()
         runCatching { videoTrack?.setEnabled(on) }
     }
     fun switchCamera() {
@@ -701,25 +740,56 @@ class RtcSession(
         @Suppress("DEPRECATION")
         runCatching { audioManager.isSpeakerphoneOn = on }
     }
-    /** Local preview renderer hookup (Compose AndroidView calls these). */
-    fun bindLocalView(v: SurfaceViewRenderer) { runCatching { videoTrack?.addSink(v) } }
-    fun unbindLocalView(v: SurfaceViewRenderer) { runCatching { videoTrack?.removeSink(v) } }
-    fun bindRemoteView(v: SurfaceViewRenderer) { runCatching { remoteVideoTrack?.addSink(v) } }
-    fun unbindRemoteView(v: SurfaceViewRenderer) { runCatching { remoteVideoTrack?.removeSink(v) } }
+    /** Local preview renderer hookup (Compose AndroidView calls these).
+     *  ROUND 95: each bind records the track it bound to; unbind (and
+     *  dispose) removes the sink from that recorded track. */
+    fun bindLocalView(v: SurfaceViewRenderer) {
+        if (localSinks.containsKey(v) && localSinks[v] === videoTrack) return
+        localSinks.remove(v)?.let { old -> runCatching { old.removeSink(v) } }
+        localSinks[v] = videoTrack
+        runCatching { videoTrack?.addSink(v) }
+    }
+    fun unbindLocalView(v: SurfaceViewRenderer) {
+        val bound = if (localSinks.containsKey(v)) localSinks.remove(v) else videoTrack
+        runCatching { bound?.removeSink(v) }
+    }
+    fun bindRemoteView(v: SurfaceViewRenderer) {
+        if (remoteSinks.containsKey(v) && remoteSinks[v] === remoteVideoTrack) return
+        remoteSinks.remove(v)?.let { old -> runCatching { old.removeSink(v) } }
+        remoteSinks[v] = remoteVideoTrack
+        runCatching { remoteVideoTrack?.addSink(v) }
+    }
+    fun unbindRemoteView(v: SurfaceViewRenderer) {
+        val bound = if (remoteSinks.containsKey(v)) remoteSinks.remove(v) else remoteVideoTrack
+        runCatching { bound?.removeSink(v) }
+    }
 
     fun dispose() {
         if (disposed) return
         disposed = true
+        // ROUND 95: no callback may act after dispose — a stale
+        // session's ICE/failed/remote-video events must never reach
+        // the controller (they would act on whatever call is live).
+        events = null
         // ROUND 72 (F4): the stats loop dies with the session.
         runCatching { statsJob?.cancel(); statsJob = null }
         runCatching { statsScope.cancel() }
-        runCatching { videoCapturer?.stopCapture() }
+        stopCapturing()
         runCatching { videoCapturer?.dispose() }
         runCatching { captureHelper?.dispose() }
-        runCatching { videoSource?.dispose() }
-        runCatching { audioSource?.dispose() }
+        // ROUND 95: detach sinks from the tracks they were bound to,
+        // close the peer connection, THEN dispose the local tracks
+        // (they leaked before — only the sources were disposed),
+        // and only then the sources feeding them.
+        localSinks.forEach { (v, t) -> runCatching { t?.removeSink(v) } }
+        remoteSinks.forEach { (v, t) -> runCatching { t?.removeSink(v) } }
+        localSinks.clear(); remoteSinks.clear()
         runCatching { pc?.close() }
         runCatching { pc?.dispose() }
+        runCatching { audioTrack?.dispose() }
+        runCatching { videoTrack?.dispose() }
+        runCatching { videoSource?.dispose() }
+        runCatching { audioSource?.dispose() }
         runCatching {
             audioManager.mode = AudioManager.MODE_NORMAL
             @Suppress("DEPRECATION")
@@ -802,6 +872,24 @@ object CallController {
     }
     private var callDocReg: ListenerRegistration? = null
     private var ringJob: Job? = null
+    /** ROUND 95: the callId whose accept() is in flight — set
+     *  synchronously before the accept coroutine launches, so a
+     *  double-tap (or any re-entry) can never start a second
+     *  accept for the same call and leak the first session. */
+    private var acceptingCallId: String? = null
+
+    /** ROUND 95: is [callId] still the live (ringing/connected)
+     *  call? Every async continuation and stale callback re-checks
+     *  this after each await: hangup / lock / ring-timeout during
+     *  setup must never resurrect an invisible live call, and a
+     *  disposed session's callbacks must never act on the NEXT
+     *  call. Failed/Idle are not active. */
+    private fun isActiveCall(callId: String): Boolean = when (val st = state.value) {
+        is CallUiState.Outgoing -> st.callId == callId
+        is CallUiState.Incoming -> st.callId == callId
+        is CallUiState.Connected -> st.callId == callId
+        else -> false
+    }
     private var answerApplied = false
     private var processedCallerCands = 0
     private var processedCalleeCands = 0
@@ -924,6 +1012,20 @@ object CallController {
         state.value = CallUiState.Outgoing(threadId, callId, video, person, System.currentTimeMillis())
         armRingTimeout(threadId, callId)
         scope.launch {
+            // ROUND 95: hangup / lock / ring-timeout can land while
+            // any await below is in flight. After EVERY await the
+            // call must still be the live Outgoing one; otherwise
+            // abort, dispose the half-built session and delete the
+            // signaling doc — never resurrect an invisible live call
+            // (doc created, peer rung, media running, UI gone).
+            var s: RtcSession? = null
+            fun stillOutgoing(): Boolean =
+                (state.value as? CallUiState.Outgoing)?.callId == callId
+            suspend fun abortStale() {
+                if (session === s) session = null
+                s?.dispose()
+                CallSignal.deleteCallTree(threadId, callId)
+            }
             try {
                 val peer = AppState.thread(threadId)?.person ?: person
                 // signaling lives UNDER the chat doc (rules gate it on the
@@ -931,13 +1033,18 @@ object CallController {
                 // round 2 this create raced the thread bootstrap and the rules
                 // refusal was invisible (generic toast, instant teardown).
                 FirebaseEngine.ensureChatDoc(threadId, peer.uid)
-                val s = RtcSession(ctx, hasVideo = video,
+                if (!stillOutgoing()) { abortStale(); return@launch }
+                val built = RtcSession(ctx, hasVideo = video,
                     cameraOn = settings.cameraDefaultOn, speakerOn = settings.speakerDefaultOn)
-                wireEvents(s, threadId, callId, role = "caller")
-                session = s
-                val offer = s.createOffer()
+                s = built
+                if (!stillOutgoing()) { abortStale(); return@launch }
+                wireEvents(built, threadId, callId, role = "caller")
+                session = built
+                val offer = built.createOffer()
+                if (!stillOutgoing()) { abortStale(); return@launch }
                 CallSignal.createCall(threadId, callId, if (video) "video" else "audio",
                     FirebaseEngine.uid, peer.uid, offer)
+                if (!stillOutgoing()) { abortStale(); return@launch }
                 // ROUND 58: the call doc exists NOW — fire the peer's
                 // FCM call push (best-effort, background, failures
                 // swallowed; this is what replaced the deleted alert
@@ -949,7 +1056,12 @@ object CallController {
                 attachDocListener(threadId, callId, role = "caller")
             } catch (e: Exception) {
                 Log.e("TikuCall", "startCall failed for chat $threadId", e)
-                failCall(threadId, FirebaseEngine.sendFailureReason(e))
+                // ROUND 95: a failure for a call that is already gone
+                // (hung up / locked mid-setup) just cleans up its own
+                // session + doc; failCall would early-return on Idle
+                // and leak the session, or worse, fail the NEXT call.
+                if (stillOutgoing()) failCall(threadId, FirebaseEngine.sendFailureReason(e), callId)
+                else abortStale()
             }
         }
     }
@@ -996,8 +1108,22 @@ object CallController {
             ringJob?.cancel(); ringJob = null
             return
         }
+        // ROUND 95: single-flight, claimed SYNCHRONOUSLY before the
+        // coroutine launches — a double-tap used to start two
+        // accepts, and the first session leaked (overwritten in
+        // `session`, never disposed, camera/mic live).
+        if (acceptingCallId == st.callId) return
+        acceptingCallId = st.callId
         val settings = SettingsStore.state.value
         scope.launch {
+            var s: RtcSession? = null
+            fun stillIncoming(): Boolean =
+                (state.value as? CallUiState.Incoming)?.callId == st.callId
+            suspend fun abortStale() {
+                if (session === s) session = null
+                s?.dispose()
+                CallSignal.deleteCallTree(st.threadId, st.callId)
+            }
             try {
                 // ROUND 7: prefer the offer cached from the ringing snapshot.
                 // Fallback: re-read with bounded retries instead of failing
@@ -1014,6 +1140,11 @@ object CallController {
                     if (offer == null) { attempt++; delay(400) }
                 }
                 val offerSdp = offer
+                // ROUND 95: reject / timeout / lock during the last
+                // readOffer await already resolved this call — the
+                // no-answer path below (recordOutcome + finish) must
+                // not run against whatever state replaced it.
+                if (!stillIncoming()) return@launch
                 if (offerSdp == null) {
                     // ROUND 7 (b)+(d): the offer never materialised. With the
                     // atomic createCall, a ringing doc either carries its
@@ -1028,12 +1159,19 @@ object CallController {
                     // the callee's call doc provably exists (the watcher saw
                     // it ringing) — ICE egress needs no gate on this side.
                     iceGateOpen = true; iceBuffer.clear()
-                    val s = RtcSession(ctx, hasVideo = st.video,
+                    val built = RtcSession(ctx, hasVideo = st.video,
                         cameraOn = settings.cameraDefaultOn, speakerOn = settings.speakerDefaultOn)
-                    wireEvents(s, st.threadId, st.callId, role = "callee")
-                    session = s
-                    val answer = s.acceptOffer(offerSdp)
+                    s = built
+                    // ROUND 95: re-check after every await (and after
+                    // building the session) — reject/timeout mid-accept
+                    // must not resurrect a Connected call nobody sees.
+                    if (!stillIncoming()) { abortStale(); return@launch }
+                    wireEvents(built, st.threadId, st.callId, role = "callee")
+                    session = built
+                    val answer = built.acceptOffer(offerSdp)
+                    if (!stillIncoming()) { abortStale(); return@launch }
                     CallSignal.acceptCall(st.threadId, st.callId, answer)
+                    if (!stillIncoming()) { abortStale(); return@launch }
                     attachDocListener(st.threadId, st.callId, role = "callee")
                     state.value = CallUiState.Connected(st.threadId, st.callId, st.video, st.person,
                         System.currentTimeMillis(), speakerOn = settings.speakerDefaultOn,
@@ -1043,7 +1181,19 @@ object CallController {
                 }
             } catch (e: Exception) {
                 Log.e("TikuCall", "accept failed for call ${st.callId}", e)
-                failCall(st.threadId, FirebaseEngine.sendFailureReason(e))
+                // ROUND 95: dispose the just-created session
+                // REGARDLESS of state — failCall early-returns on
+                // Idle (reject/timeout already tore down) and used
+                // to leak it. Only a still-ringing call fails visibly.
+                if (session === s) session = null
+                s?.dispose()
+                if (stillIncoming()) {
+                    failCall(st.threadId, FirebaseEngine.sendFailureReason(e), st.callId)
+                } else {
+                    CallSignal.deleteCallTree(st.threadId, st.callId)
+                }
+            } finally {
+                if (acceptingCallId == st.callId) acceptingCallId = null
             }
         }
     }
@@ -1077,9 +1227,18 @@ object CallController {
     private fun wireEvents(s: RtcSession, threadId: String, callId: String, role: String) {
         myRole = role
         s.events = object : RtcSession.Events {
+            // ROUND 95: every callback captures THIS call's id and
+            // no-ops unless it is still the live call — a stale
+            // session's callbacks (in flight across dispose, or from
+            // a superseded attempt) must never push candidates for,
+            // fail, or tick-bump whatever call replaced it.
             override fun onIceCandidate(c: IceCandidate) {
+                if (!isActiveCall(callId)) return
                 val push: suspend () -> Unit = { CallSignal.pushCandidate(threadId, callId, role, c) }
-                scope.launch { if (iceGateOpen) push() else iceBuffer += push }
+                scope.launch {
+                    if (!isActiveCall(callId)) return@launch
+                    if (iceGateOpen) push() else iceBuffer += push
+                }
             }
             override fun onMediaConnected() {
                 // media is flowing — if we are still "Outgoing" (caller side),
@@ -1087,14 +1246,17 @@ object CallController {
             }
             override fun onFailed() {
                 scope.launch {
+                    if (!isActiveCall(callId)) return@launch
                     Log.e("TikuCall", "ICE connection failed for call $callId")
-                    failCall(threadId, "the connection failed")
+                    failCall(threadId, "the connection failed", callId)
                 }
             }
             override fun onRemoteVideo() {
                 // tick bump forces CallScreen recomposition so it rebinds the remote sink
                 val st = state.value
-                if (st is CallUiState.Connected) state.value = st.copy(tick = st.tick + 1)
+                if (st is CallUiState.Connected && st.callId == callId) {
+                    state.value = st.copy(tick = st.tick + 1)
+                }
             }
         }
     }
@@ -1126,13 +1288,19 @@ object CallController {
             val peerCameraOff = (data[if (role == "caller") "cameraCallee" else "cameraCaller"] as? Boolean) == false &&
                 data.containsKey(if (role == "caller") "cameraCallee" else "cameraCaller")
             if (peerCameraOff != remoteCameraOff.value) remoteCameraOff.value = peerCameraOff
+            // ROUND 95: capture THIS call's session and re-check the
+            // call is still live inside the launch — a snapshot
+            // queued across teardown must not apply its answer /
+            // candidates to the NEXT call's session.
+            val sess = session
             scope.launch {
+                if (!isActiveCall(callId)) return@launch
                 runCatching {
                     if (role == "caller") {
                         val ans = data["answer"] as? String
                         if (ans != null && !answerApplied) {
                             answerApplied = true
-                            session?.setRemoteAnswer(decodeSdp(ans))
+                            sess?.setRemoteAnswer(decodeSdp(ans))
                             val cur = state.value
                             if (cur is CallUiState.Outgoing && cur.callId == callId) {
                                 state.value = CallUiState.Connected(
@@ -1147,14 +1315,14 @@ object CallController {
                         @Suppress("UNCHECKED_CAST")
                         val cands = (data["calleeCands"] as? List<String>) ?: emptyList()
                         while (processedCalleeCands < cands.size) {
-                            decodeCandidate(cands[processedCalleeCands])?.let { session?.addRemoteCandidate(it) }
+                            decodeCandidate(cands[processedCalleeCands])?.let { sess?.addRemoteCandidate(it) }
                             processedCalleeCands++
                         }
                     } else {
                         @Suppress("UNCHECKED_CAST")
                         val cands = (data["callerCands"] as? List<String>) ?: emptyList()
                         while (processedCallerCands < cands.size) {
-                            decodeCandidate(cands[processedCallerCands])?.let { session?.addRemoteCandidate(it) }
+                            decodeCandidate(cands[processedCallerCands])?.let { sess?.addRemoteCandidate(it) }
                             processedCallerCands++
                         }
                     }
@@ -1186,9 +1354,12 @@ object CallController {
      * hold it on screen briefly; ONLY THEN tear down and delete the signaling
      * trace (finish). A call must never fail silently again.
      */
-    private fun failCall(threadId: String, reason: String) {
+    private fun failCall(threadId: String, reason: String, forCallId: String? = null) {
         val st = state.value
         if (st is CallUiState.Failed) return
+        // ROUND 95: a failure reported for a call that is no longer
+        // live must not fail whatever call replaced it.
+        if (forCallId != null && ids(st)?.second != forCallId) return
         ids(st) ?: return
         // round 4: a call that HAD connected still leaves its "ended" event
         // even when it dies by ICE failure; a call that never connected
@@ -1215,10 +1386,19 @@ object CallController {
         iceGateOpen = false; iceBuffer.clear()
         clearTransientCallState()
         state.value = CallUiState.Failed(threadId, callId, video, person, reason)
-        AppState.go(Screen.Call(threadId, video))
+        // ROUND 95: only navigate when the call screen is already
+        // showing and the call is not minimized — a minimized
+        // (PiP) call failing must not yank the user fullscreen out
+        // of the chat, and pipMinimized must not outlive the call.
+        val wasMinimized = pipMinimized.value
+        pipMinimized.value = false
+        if (!wasMinimized && AppState.screen is Screen.Call) {
+            AppState.go(Screen.Call(threadId, video))
+        }
         scope.launch {
             delay(2600)
-            if (state.value is CallUiState.Failed) {
+            val now = state.value
+            if (now is CallUiState.Failed && now.callId == callId) {
                 finish(threadId, deleteDocs = true, quiet = true)
             }
         }

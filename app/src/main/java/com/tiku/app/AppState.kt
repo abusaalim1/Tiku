@@ -240,6 +240,13 @@ object AppState {
         toastJob?.cancel()
         toastJob = scope.launch { delay(2200); toastText = null }
     }
+    /** ROUND 95: drop any standing toast (and its timer) — the lock
+     *  paths clear it so gated copy never lingers over the facade,
+     *  and a stale timer can't cut the exit toast short. */
+    fun clearToast() {
+        toastJob?.cancel()
+        toastText = null
+    }
 
     // ---- bottom sheet host ----
     var sheetContent by mutableStateOf<(@Composable () -> Unit)?>(null)
@@ -257,6 +264,9 @@ object AppState {
 
     fun isChatRoot(dest: Screen): Boolean = when (dest) {
         is Screen.Welcome, is Screen.Password, is Screen.Restore, is Screen.ProfileSetup,
+        // ROUND 95: PasswordReset joins the set — it shows the same
+        // gated reset surface, so FLAG_SECURE must cover it too.
+        is Screen.PasswordReset,
         is Screen.TikGate, is Screen.Home, is Screen.Chat, is Screen.ChatDetails,
         is Screen.Call, is Screen.Story, is Screen.Moments, is Screen.TikaBot -> true
         else -> false

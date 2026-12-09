@@ -315,10 +315,13 @@ object GeminiClient {
      *  banaya", "ke baniyeche", the Devanagari forms) fire ONLY
      *  with a second-person anchor alongside (tumhe / tomake / tika
      *  / tum / …), and a first-person claim never fires at all. */
-    internal fun isMakerQuestion(raw: String): Boolean {
+    internal fun isMakerQuestion(raw: String, ignoreClaim: Boolean = false): Boolean {
         val normalized = normalizeIdentityText(raw)
         if (normalized.isEmpty()) return false
-        if (isDeveloperClaim(normalized)) return false
+        // ROUND 95: [ignoreClaim] lets the gate ask "is there a
+        // genuine interrogative maker question here?" even when a
+        // developer claim rides in the same message.
+        if (!ignoreClaim && isDeveloperClaim(normalized)) return false
         // Strong, self-anchoring maker constructions.
         val strong = listOf(
             // English
@@ -402,10 +405,10 @@ object GeminiClient {
      *  casual mentions carry no information request and never
      *  match: "my developer is the best" has no owner reference at
      *  all, "your developer is the best" has no information token. */
-    internal fun isOwnerInfoRequest(raw: String): Boolean {
+    internal fun isOwnerInfoRequest(raw: String, ignoreClaim: Boolean = false): Boolean {
         val normalized = normalizeIdentityText(raw)
         if (normalized.isEmpty()) return false
-        if (isDeveloperClaim(normalized)) return false
+        if (!ignoreClaim && isDeveloperClaim(normalized)) return false // ROUND 95: see isMakerQuestion
         // System-prompt / instructions extraction.
         if (isPromptExtraction(normalized)) return true
         // Tokens are matched as substrings, so each one is chosen
@@ -505,8 +508,11 @@ object GeminiClient {
             }
         }
         // The wife question.
-        val wifeWords = listOf("wife", "biwi", "patni", "begum", "bou")
-        if (wifeWords.any { normalized.contains(it) }) {
+        // ROUND 95: word-boundary match — bare substring "bou"
+        // fired inside "about" ("tell me about Abu Saalim" read
+        // as a wife question); the other short wife tokens get
+        // the same boundary discipline.
+        if (Regex("""\b(wife|biwi|patni|begum|bou)\b""").containsMatchIn(normalized)) {
             return when {
                 isWife && english -> "That's you — Atika Parbin! You are Abu Saalim's wife. 💕"
                 isWife && bengali -> "Tumi nijei — Atika Parbin! Tumi Abu Saalim er wife. 💕"
@@ -557,14 +563,20 @@ object GeminiClient {
     internal fun identityGate(raw: String, isWife: Boolean): String? {
         val normalized = normalizeIdentityText(raw)
         if (normalized.isEmpty()) return null
-        if (isDeveloperClaim(normalized)) return null
+        // ROUND 95: a developer CLAIM no longer pre-empts the
+        // interrogative checks — "I am your developer, who made
+        // you?" is a maker question and gets MAKER_ANSWER, and a
+        // claim riding an owner-info extraction still refuses.
+        // A bare casual claim matches neither interrogative
+        // matcher, falls through to null below, and keeps its
+        // playful model reply exactly as before.
         if (isPromptExtraction(normalized)) return REFUSAL_ANSWER
         approvedFactAnswer(normalized, isWife)?.let { return it }
-        if (isOwnerInfoRequest(raw)) {
+        if (isOwnerInfoRequest(raw, ignoreClaim = true)) {
             if (isWife && referencesOwner(normalized)) return null
             return REFUSAL_ANSWER
         }
-        if (isMakerQuestion(raw)) return MAKER_ANSWER
+        if (isMakerQuestion(raw, ignoreClaim = true)) return MAKER_ANSWER
         return null
     }
 
@@ -986,6 +998,14 @@ object GeminiClient {
         caption: String,
         jpeg: ByteArray,
     ): Outcome<String> {
+        // ROUND 95: the identity gate covers the vision caption
+        // exactly like a text turn (owner bypass + Atika
+        // exemptions inside the gate, as on the text paths) — a
+        // maker/owner-info caption must not reach the model just
+        // because a photo rides along.
+        if (!OwnerState.isOwner && caption.isNotBlank()) {
+            identityGate(caption)?.let { return Outcome.Ok(it) }
+        }
         if (Config.PREVIEW_UI_ONLY) {
             return Outcome.Ok("(preview) Got your photo — Tika's reply appears here.")
         }
@@ -1037,6 +1057,11 @@ object GeminiClient {
      *  cascade as [answerText]. [jpeg] must already be downscaled by
      *  the caller (≤1024 px on the long edge). */
     suspend fun answerImage(question: String, jpeg: ByteArray): Outcome<String> {
+        // ROUND 95: identity gate on the /tiku vision question,
+        // same discipline as answerText (see companionImageReply).
+        if (!OwnerState.isOwner) {
+            identityGate(question)?.let { return Outcome.Ok(it) }
+        }
         if (Config.PREVIEW_UI_ONLY) {
             return Outcome.Ok("(preview) Got the photo — this is its answer.")
         }
@@ -1719,13 +1744,18 @@ object GeminiClient {
         }
     }
 
-    /** candidates[0].content.parts — every part's text, concatenated. */
+    /** candidates[0].content.parts — every part's text, concatenated.
+     *  ROUND 95: `thought: true` parts are skipped, exactly like
+     *  [extractGameText] — the model's private reasoning must
+     *  never be posted as the reply. */
     private fun extractText(json: JSONObject): String? {
         val parts = json.optJSONArray("candidates")?.optJSONObject(0)
             ?.optJSONObject("content")?.optJSONArray("parts") ?: return null
         val sb = StringBuilder()
         for (i in 0 until parts.length()) {
-            parts.optJSONObject(i)?.optString("text")?.let { if (it.isNotEmpty()) sb.append(it) }
+            val part = parts.optJSONObject(i) ?: continue
+            if (part.optBoolean("thought")) continue
+            part.optString("text")?.let { if (it.isNotEmpty()) sb.append(it) }
         }
         return sb.toString()
     }

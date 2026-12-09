@@ -786,7 +786,13 @@ object FirebaseEngine : ChatRepo {
         val peerPub = publicKeyCache[peerUid] ?: run {
             fetchPerson(peerUid); publicKeyCache[peerUid]
         } ?: throw IllegalStateException("Peer public key missing")
-        val key = Crypto.conversationKey(priv, peerPub, uid, peerUid)
+        // ROUND 95: myUid(), never raw auth uid — auth can momentarily
+        // be "" while restoring, and a key derived with an empty salt
+        // half encrypts sends the peer can NEVER decrypt. Refuse to
+        // derive/cache instead (callers treat the throw as not-ready).
+        val me = myUid()
+        if (me.isEmpty()) throw IllegalStateException("Identity uid not ready")
+        val key = Crypto.conversationKey(priv, peerPub, me, peerUid)
         convKeyCache[chatId] = key
         return key
     }
@@ -1872,6 +1878,20 @@ object FirebaseEngine : ChatRepo {
         val online = snap.getBoolean("online") == true
         val lsMs = snap.getTimestamp("lastSeen")?.toDate()?.time ?: 0L
         val hbMs = snap.getTimestamp("hbAt")?.toDate()?.time ?: 0L
+        // ROUND 95: peer identity rotation (start-fresh / new keypair)
+        // must be picked up live — this listener already receives the
+        // peer's publicKey on every snapshot and used to discard it,
+        // so this phone kept encrypting to the retired key until
+        // lock/restart. On change: refresh the cache and evict the
+        // derived conversation keys for chats with this peer.
+        snap.getString("publicKey")?.takeIf { it.isNotEmpty() }?.let { pub ->
+            if (publicKeyCache[peerUid] != pub) {
+                publicKeyCache[peerUid] = pub
+                AppState.threads.value
+                    .filter { it.person.uid == peerUid }
+                    .forEach { convKeyCache.remove(it.id) }
+            }
+        }
         profileCache[peerUid]?.let { cached ->
             if (cached.online != online || cached.lastSeenMs != lsMs || cached.hbAtMs != hbMs) {
                 profileCache[peerUid] = cached.copy(online = online, lastSeenMs = lsMs, hbAtMs = hbMs)
@@ -1979,16 +1999,21 @@ object FirebaseEngine : ChatRepo {
         // lock. They simply re-download on the next unlock.
         msgCache.clear(); hasOlderCache.clear(); clearedBeforeCache.clear(); loadingOlder.clear()
         runCatching {
+            // ROUND 95: purge EVERY decrypted-media cache prefix, not
+            // just voice — dl_* video/audio/game plaintext and camera/
+            // staging captures survived the re-lock. outbox_* staged
+            // sends are kept deliberately (pending-send payload).
+            val prefixes = listOf("dl_", "vid_", "capvid_", "cap_inapp_", "vn_")
             appCtx.cacheDir.listFiles()?.forEach { f ->
-                if (f.name.startsWith("dl_") && f.name.endsWith(".m4a")) f.delete()
+                if (prefixes.any { f.name.startsWith(it) }) f.delete()
             }
         }
     }
 
     // ROUND 8 (item A) + ROUND 88: presence heartbeat — while I'm online,
-    // my heartbeat stamp is refreshed every 60s so a crash/kill (which
+    // my heartbeat stamp is refreshed every 30s so a crash/kill (which
     // never gets to write online=false) SELF-EXPIRES on the peer's screen
-    // within ~2 minutes (see presenceText / PresencePolicy) instead of
+    // within ~90 seconds (see presenceText / PresencePolicy) instead of
     // showing "online" forever with a days-old last seen next to it.
     // ROUND 88: the job lives in the engine's process-lifetime scope, so
     // it keeps ticking while the app is BACKGROUNDED-but-alive — a mere
@@ -1997,6 +2022,46 @@ object FirebaseEngine : ChatRepo {
     @Volatile private var presenceOnline = false
     private var presenceJob: kotlinx.coroutines.Job? = null
 
+    // ROUND 95: the signed-in user's ID token, refreshed on every
+    // heartbeat tick so the exit write (PresenceExitRest) always has
+    // a fresh one without an async fetch while the process is dying.
+    @Volatile private var cachedIdToken: String = ""
+
+    private fun refreshCachedIdToken() {
+        runCatching {
+            auth.currentUser?.getIdToken(false)
+                ?.addOnSuccessListener { r -> r.token?.let { cachedIdToken = it } }
+        }
+    }
+
+    /**
+     * ROUND 95 — real-exit offline write (swipe-away via
+     * PresenceExitService.onTaskRemoved, or MainActivity.onDestroy).
+     * Cancels the heartbeat FIRST so a process that survives the
+     * swipe can never re-assert online=true, then writes
+     * online=false via the SDK and, synchronously on IO, via REST —
+     * the SDK update is queued in-process and may die with the
+     * process before landing; the REST PATCH is a blocking HTTP
+     * call that lands in seconds while the system still lets us
+     * run. No-op when presence was not online (locked / signed out
+     * already wrote their own offline). A fast reopen re-asserts
+     * online=true from onResume, and the next heartbeat tick
+     * re-asserts it again, so an exit write landing after a reopen
+     * self-heals within one tick.
+     */
+    fun markOfflineOnExit() {
+        if (!presenceOnline) return
+        val myUid = uid
+        val token = cachedIdToken
+        val lsOn = SettingsStore.state.value.lastSeen
+        setPresence(false)
+        if (myUid.isNotEmpty() && token.isNotEmpty()) {
+            scope.launch(Dispatchers.IO) {
+                PresenceExitRest.writeOffline(myUid, token, lsOn)
+            }
+        }
+    }
+
     fun setPresence(online: Boolean) {
         if (uid.isEmpty()) return
         presenceOnline = online
@@ -2004,6 +2069,14 @@ object FirebaseEngine : ChatRepo {
         val lsOn = SettingsStore.state.value.lastSeen
         val ref = db.collection(Schema.Users.COLL).document(uid)
         if (online) {
+            // ROUND 95: arm the swipe-away exit signal + cache a
+            // fresh ID token for its REST write. setPresence(true)
+            // only runs in the foreground (resume/unlock/onboarding),
+            // so starting the service here never trips the
+            // background-start restriction; re-starting an already
+            // running service is a no-op delivery.
+            if (::appCtx.isInitialized) PresenceExitService.start(appCtx)
+            refreshCachedIdToken()
             val updates = mutableMapOf<String, Any>(
                 "online" to true,
                 // ROUND 88: hbAt rides EVERY presence write, toggle or
@@ -2030,6 +2103,8 @@ object FirebaseEngine : ChatRepo {
                 while (presenceOnline) {
                     delay(PresencePolicy.HEARTBEAT_INTERVAL_MS)
                     if (presenceOnline) runCatching {
+                        // ROUND 95: keep the exit write's token fresh.
+                        refreshCachedIdToken()
                         val tick = mutableMapOf<String, Any>(
                             "online" to true,
                             "hbAt" to FieldValue.serverTimestamp(),
@@ -2227,7 +2302,18 @@ object FirebaseEngine : ChatRepo {
         msgsReg = db.collection(Schema.Chats.COLL).document(id)
             .collection(Schema.Chats.MESSAGES)
             .orderBy("ts", Query.Direction.DESCENDING).limit(PAGE_SIZE)
-            .addSnapshotListener { snap, _ ->
+            .addSnapshotListener { snap, err ->
+                // ROUND 95: a listener error used to freeze the open
+                // chat silently forever. Drop the dead registration
+                // and re-attach while the chat stays open.
+                if (err != null) {
+                    Log.e("TikuChat", "messages listener error chat=$id", err)
+                    msgsReg?.remove(); msgsReg = null
+                    if (openChatIds.contains(id)) {
+                        scope.launch { delay(2_000); if (openChatIds.contains(id)) attachMessages(id) }
+                    }
+                    return@addSnapshotListener
+                }
                 if (snap == null) return@addSnapshotListener
                 // ROUND 77 (WS-B): remember this page for the
                 // foreground re-mark (see refreshSeenForForegroundChat)
@@ -2887,6 +2973,7 @@ object FirebaseEngine : ChatRepo {
             delAll = delAllDoc,
             isOwnMessage = me,
             senderUid = sender,
+            receiverIsOwner = OwnerState.isOwner,
             kindRaw = kindRaw,
             hasTextContent = !doc.getString("ct").isNullOrEmpty() ||
                 !doc.getString("eCt").isNullOrEmpty(),
@@ -3108,7 +3195,11 @@ object FirebaseEngine : ChatRepo {
         // download, or the incremental path's held copy): no download is
         // ever triggered for the vault, and light previews (no payload)
         // stash nothing but text.
-        if (!me) {
+        // ROUND 95: view-once media is never vault-stashed unless the
+        // owner's unlimited toggle is ON — the vault silently kept a
+        // permanent copy before any counted view, nullifying the
+        // toggle. Ordinary media retention is unchanged.
+        if (!me && (built.vo == null || VoStore.ownerBypass(appCtx))) {
             when (built.kind) {
                 MsgKind.TEXT -> if (built.text.isNotEmpty()) {
                     val p = runCatching { AppState.thread(chatId)?.person }.getOrNull()
@@ -3477,6 +3568,25 @@ object FirebaseEngine : ChatRepo {
         }
     }
 
+    /**
+     * ROUND 95 — re-delivery guard: a send that actually landed but
+     * whose outbox remove() was lost (process death) used to be
+     * re-set() wholesale on the next drain/retry, resurrecting
+     * deletes/edits and wiping reactions/stars/seen/voDone. The
+     * server doc is the truth: if it exists with content (or a
+     * delAll tombstone), the message WAS delivered — drop the
+     * outbox entry instead of overwriting. A get() failure (missing
+     * doc under member rules) means "not delivered", proceed.
+     */
+    private suspend fun alreadyDelivered(id: String, msgId: String): Boolean {
+        val snap = runCatching { msgRef(id, msgId).get().await() }.getOrNull()
+            ?: return false
+        if (!snap.exists()) return false
+        return snap.getBoolean("delAll") == true ||
+            !snap.getString("ct").isNullOrEmpty() ||
+            (snap.getLong("mediaChunks") ?: 0L) > 0L
+    }
+
     private suspend fun deliverText(id: String, peerUid: String, local: TikuMessage) {
         outboxInFlight += local.id
         try {
@@ -3497,6 +3607,11 @@ object FirebaseEngine : ChatRepo {
             // ROUND 37: same additive discipline for AI authorship —
             // `ai` is written only on Tika's own messages.
             if (local.ai) docData["ai"] = true
+            if (alreadyDelivered(id, local.id)) {
+                AppState.setMessageStatus(id, local.id, SendStatus.SENT)
+                OutboxStore.remove(local.id)
+                return
+            }
             msgRef(id, local.id).set(docData).await()
             AppState.setMessageStatus(id, local.id, SendStatus.SENT)
             // ROUND 78 (WS-3): the write landed — the outbox entry has
@@ -3778,8 +3893,14 @@ object FirebaseEngine : ChatRepo {
      *  downloads those payloads. Fetches the doc fresh, decrypts with
      *  forceLoad (chunks -> cache file -> poster for video), then swaps
      *  the loaded copy into the cache so the thread rebuild picks it up. */
+    // ROUND 95: per-message fetch in-flight guard — double-tapping
+    // "Tap to load" raced two writers on the same cache file.
+    private val fetchInFlight = mutableSetOf<String>()
+
     override fun fetchMedia(id: String, msgId: String) {
+        if (!fetchInFlight.add(msgId)) return
         scope.launch {
+          try {
             // ROUND 34: NO silent exits. The old body returned quietly on
             // a missing peer/key/doc and — worst — when the decrypt came
             // back without a localPath, so a stuck tap looked exactly like
@@ -3799,6 +3920,19 @@ object FirebaseEngine : ChatRepo {
                         ?: throw IllegalStateException("encryption key not ready")
                     val doc = msgRef(id, msgId).get().await()
                     if (!doc.exists()) throw IllegalStateException("message not found")
+                    // ROUND 95: never resurrect a deleted message's
+                    // media (owner delete destroys chunks; a retained
+                    // copy is the owner's, decided in decryptDoc).
+                    if (doc.getBoolean("delAll") == true &&
+                        !DeleteRetention.retained(
+                            delAll = true, isOwnMessage = false,
+                            senderUid = doc.getString("senderId").orEmpty(),
+                            receiverIsOwner = OwnerState.isOwner,
+                            kindRaw = doc.getString("kind").orEmpty(),
+                            hasTextContent = !doc.getString("ct").isNullOrEmpty(),
+                            mediaSurvived = (doc.getLong("mediaChunks") ?: 0L) > 0L,
+                        )
+                    ) throw IllegalStateException("message was deleted")
                     val chunks = (doc.getLong("mediaChunks") ?: 0L).toInt()
                     if (chunks <= 0 && doc.getString("kind") != "image") {
                         // The doc exists but carries no payload yet: the
@@ -3823,6 +3957,9 @@ object FirebaseEngine : ChatRepo {
                 if (attempt == 0) delay(800) // one full re-fetch before giving up
             }
             AppState.toast("Couldn't load the media — tap to try again")
+          } finally {
+            fetchInFlight -= msgId
+          }
         }
     }
 
@@ -3865,7 +4002,27 @@ object FirebaseEngine : ChatRepo {
                 docData["game"] = true
                 docData["gtitle"] = local.gameTitle
             }
-            ref.set(docData).await()
+            if (alreadyDelivered(id, local.id)) {
+                AppState.setMessageStatus(id, local.id, SendStatus.SENT)
+                OutboxStore.remove(local.id)
+                if (local.kind == MsgKind.IMAGE) {
+                    runCatching { File(appCtx.cacheDir, "outbox_${local.id}.jpg").delete() }
+                }
+                return
+            }
+            // ROUND 95: a stub doc from a died-mid-upload attempt gets
+            // a MERGE set without the social fields, so reactions /
+            // stars / seen / deleted-for-me accumulated since are
+            // never wiped by the retry.
+            val stubExists = runCatching { ref.get().await().exists() }.getOrDefault(false)
+            if (stubExists) {
+                docData.remove("reaction"); docData.remove("starredBy")
+                docData.remove("deletedFor"); docData.remove("seenBy")
+                docData.remove("ts")
+                ref.set(docData, SetOptions.merge()).await()
+            } else {
+                ref.set(docData).await()
+            }
             val chunks = MediaStore.upload(db, id, local.id, ctBytes)
             ref.update("mediaChunks", chunks).await()
             AppState.setMessageStatus(id, local.id, SendStatus.SENT)
@@ -3890,9 +4047,10 @@ object FirebaseEngine : ChatRepo {
                 MsgKind.VOICE -> PushSender.notifyMessage(id, peerUid, local.id, "voice")
                 else -> Unit
             }
-            // the recording temp file is only cleaned up once delivery landed —
-            // a FAILED voice note keeps its file so tap-to-retry can resend it.
-            if (local.kind == MsgKind.VOICE) local.localPath?.let { runCatching { File(it).delete() } }
+            // ROUND 95: the sender's voice file is KEPT as their local
+            // copy (like video) — deleting it left localPath dangling,
+            // so own-note Save failed and play re-downloaded. The lock
+            // purge cleans cache copies on re-lock.
             liftHideOnSend(id)
             touchChat(id)
         } catch (e: Exception) {
@@ -4667,8 +4825,30 @@ object FirebaseEngine : ChatRepo {
                 "durationMs" to 0, "amps" to emptyList<Int>(),
                 "delAll" to true,
                 "delAt" to FieldValue.serverTimestamp(),
+                // ROUND 95: every other content-bearing field goes too
+                // — the Nikah keepsake payload, plaintext watch URL,
+                // game title, nikah state, reply link, view-once
+                // allowance. Before this they survived the "destroy".
+                "ksCt" to FieldValue.delete(), "ksIv" to FieldValue.delete(),
+                "wpUrl" to FieldValue.delete(), "wpVid" to FieldValue.delete(),
+                "wpKind" to FieldValue.delete(), "gtitle" to FieldValue.delete(),
+                "nk" to FieldValue.delete(), "nkState" to FieldValue.delete(),
+                "replyToId" to FieldValue.delete(),
+                "vo" to FieldValue.delete(), "voDone" to FieldValue.delete(),
             ),
         ).await()
+        // ROUND 95: the game/watch session docs keyed by this message
+        // id carry plaintext state (incl. the watch URL) — delete them
+        // with the message.
+        runCatching {
+            val chatRef = ref.parent.parent
+            if (chatRef != null) {
+                chatRef.collection("gamestate").document(ref.id).delete().await()
+                chatRef.collection("watchparty").document(ref.id).delete().await()
+            }
+        }.onFailure {
+            Log.e("TikuChat", "destructive delete session-doc pass failed for ${ref.id}", it)
+        }
         runCatching {
             val chunks = ref.collection("chunks").get().await()
             var batch = db.batch()
@@ -4782,9 +4962,18 @@ object FirebaseEngine : ChatRepo {
 
     /** Clear chat = per-user clearedBefore timestamp; older messages hide locally only. */
     override fun clearChat(id: String) {
+        // ROUND 95: clearing cancels any in-flight AI job for this
+        // chat (delete-equals-cancel), and the watermark uses the
+        // newest server timestamp already rendered — the device
+        // clock could run ahead of server time and hide genuinely
+        // new incoming messages as if cleared.
+        AiJobs.cancel(id)
+        val newestServerTs = AppState.thread(id)?.messages
+            ?.maxOfOrNull { it.tsMs } ?: System.currentTimeMillis()
+        clearedBeforeCache[id] = newestServerTs
         scope.launch {
             db.collection(Schema.Chats.COLL).document(id)
-                .update("clearedBefore.$uid", System.currentTimeMillis()).await()
+                .update("clearedBefore.$uid", newestServerTs).await()
             AppState.updateThread(id) { it.messages.clear() }
         }
     }
@@ -5596,7 +5785,7 @@ object FirebaseEngine : ChatRepo {
     /**
      * ROUND 8 (item A) + ROUND 88 — the peer's presence line,
      * freshness-aware: "online" is honoured only while the peer's
-     * heartbeat stamp is fresh (≤2 min — PresencePolicy.STALE_MS) or
+     * heartbeat stamp is fresh (≤90 s — PresencePolicy.STALE_MS) or
      * unmeasurable (no stamp at all — old build / never stamped; then
      * the online flag is taken at face value). ROUND 88: freshness is
      * read off hbAt when present, else lastSeen — so a peer whose

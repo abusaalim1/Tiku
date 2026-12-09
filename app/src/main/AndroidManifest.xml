@@ -61,7 +61,13 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+        <!-- ROUND 95: rotation / resize must not recreate the activity —
+             onCreate resets navigation to the facade, so a rotate inside
+             Tik used to dump the user out of their session. Compose
+             re-lays-out on these changes by itself; nothing in the app
+             depends on recreation for them. -->
         <activity android:name=".MainActivity" android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
@@ -83,5 +89,13 @@
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
             </intent-filter>
         </service>
+        <!-- ROUND 95: presence exit signal (PresenceExit.kt). Plain
+             started service, no foreground notification; its
+             onTaskRemoved fires on swipe-away/close-all (never on
+             minimize) and writes online=false before the process
+             dies. Not exported. -->
+        <service
+            android:name=".PresenceExitService"
+            android:exported="false" />
     </application>
 </manifest>

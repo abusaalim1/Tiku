@@ -9,6 +9,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -213,7 +214,13 @@ private class GameStateWriter(
     }
 
     fun dispose() {
-        handler.removeCallbacksAndMessages(null)
+        // ROUND 95: flush the pending (throttled) move synchronously
+        // instead of dropping it — closing the player inside the
+        // 300 ms window used to lose the last move.
+        synchronized(lock) {
+            handler.removeCallbacksAndMessages(null)
+            flushLocked()
+        }
     }
 
     companion object { const val MIN_WRITE_GAP_MS = 300L }
@@ -328,6 +335,16 @@ internal fun buildGameWebView(
         ) {
             if (request?.isForMainFrame == true) onLoadError?.invoke()
         }
+
+        // ROUND 95: renderer death must not take the app with it —
+        // claim the event and route to the existing error/retry face
+        // (Retry rebuilds the WebView via webAttempt).
+        override fun onRenderProcessGone(
+            view: WebView?, detail: RenderProcessGoneDetail?,
+        ): Boolean {
+            onLoadError?.invoke()
+            return true
+        }
     }
     return wv
 }
@@ -423,6 +440,15 @@ private fun GameWebViewHost(
     }
     DisposableEffect(m.id) {
         val reg = FirebaseEngine.listenGameState(chatId, m.id) { json, by ->
+            // ROUND 95: ignore MY OWN stale echo — a snapshot I authored
+            // that differs from the state this phone already holds is
+            // an earlier move landing late and would revert the board.
+            // (No local state yet → accept: a re-opened game whose last
+            // move was mine still gets its state, ROUND 52. Partner
+            // snapshots are always accepted.)
+            if (by != null && by == myUid && bridgeState.latest != null &&
+                json != bridgeState.latest
+            ) return@listenGameState
             bridgeState.latest = json
             // ROUND 52: delivery no longer skips my own snapshots —
             // pushState dedupes, and a state I authored is exactly
@@ -614,7 +640,11 @@ fun GamePlayerOverlay(
         )
         suspend fun readAny(): String? = withContext(Dispatchers.IO) {
             candidates.firstNotNullOfOrNull { p ->
+                // ROUND 95: a blank / non-HTML cache file counts as
+                // MISSING (→ re-fetch below), not as a loaded game —
+                // it used to wedge the player on a blank page.
                 runCatching { File(p).readText(Charsets.UTF_8) }.getOrNull()
+                    ?.takeIf { it.isNotBlank() && it.contains("<html", ignoreCase = true) }
             }
         }
         var loaded = readAny()

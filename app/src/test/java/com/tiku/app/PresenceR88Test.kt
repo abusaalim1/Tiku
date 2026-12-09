@@ -20,10 +20,10 @@ class PresenceR88Test {
 
     // ---------- the core arithmetic ----------
 
-    @Test fun staleThresholdIsTwiceHeartbeatInterval() {
+    @Test fun staleThresholdIsThriceHeartbeatInterval() {
         assertEquals(
-            "threshold must be exactly 2x the interval: one missed tick tolerated, two not",
-            2 * PresencePolicy.HEARTBEAT_INTERVAL_MS,
+            "threshold must be exactly 3x the interval: two missed ticks tolerated, three not",
+            3 * PresencePolicy.HEARTBEAT_INTERVAL_MS,
             PresencePolicy.STALE_MS,
         )
         assertTrue(
@@ -32,15 +32,16 @@ class PresenceR88Test {
         )
     }
 
-    @Test fun oneMissedTickStaysOnline_twoMissedGoesOffline() {
+    @Test fun twoMissedTicksStayOnline_threeMissedGoOffline() {
         val now = 1_700_000_000_000L
-        // Stamp from the tick at t=0; the t=60s tick was missed and the
-        // t=120s tick is about to land: age 119_999ms is still online.
-        assertTrue(PresencePolicy.isOnline(true, now - 119_999L, now))
+        // ROUND 95 window: 30s heartbeat, 90s stale. Stamp from the
+        // tick at t=0; t=30s and t=60s ticks missed, t=90s about to
+        // land: age 89_999ms is still online.
+        assertTrue(PresencePolicy.isOnline(true, now - 89_999L, now))
         // Boundary is inclusive: exactly STALE_MS old is still online.
-        assertTrue(PresencePolicy.isOnline(true, now - 120_000L, now))
-        // Two consecutive missed ticks: age 120_001ms is offline.
-        assertFalse(PresencePolicy.isOnline(true, now - 120_001L, now))
+        assertTrue(PresencePolicy.isOnline(true, now - 90_000L, now))
+        // Three consecutive missed ticks: age 90_001ms is offline.
+        assertFalse(PresencePolicy.isOnline(true, now - 90_001L, now))
     }
 
     @Test fun explicitOfflineIsInstantEvenWithFreshStamp() {
@@ -115,19 +116,20 @@ class PresenceR88Test {
             stamp = t
         }
         tick(0L) // setPresence(true): immediate write
-        // Background at t=30: no write, no cancel — ticks continue.
-        tick(60L)
-        tick(120L)
-        // t=150: stamp 120, age 30 -> online (minimize did not flip).
-        assertTrue(PresencePolicy.isOnline(true, stamp, 150L))
-        // Kill at t=160: stamp frozen at 120.
-        // t=280: age exactly 120_000 -> still online (boundary).
-        assertTrue(PresencePolicy.isOnline(true, stamp, 280L))
-        // t=281: age 161_000 -> offline. Kill-to-offline <= 181 s.
-        assertFalse(PresencePolicy.isOnline(true, stamp, 281L))
-        // Lock at t=150 instead: online=false -> offline instantly.
-        assertFalse(PresencePolicy.isOnline(false, stamp, 150L))
-        // Sanity: the interval itself is the 60 s the writer uses.
-        assertEquals(60_000L, interval)
+        // Background at t=15s: no write, no cancel — ticks continue.
+        tick(30_000L)
+        tick(60_000L)
+        // t=75s: stamp 60s, age 15s -> online (minimize did not flip).
+        assertTrue(PresencePolicy.isOnline(true, stamp, 75_000L))
+        // Kill at t=70s: stamp frozen at 60s.
+        // t=150s: age exactly 90_000 -> still online (boundary).
+        assertTrue(PresencePolicy.isOnline(true, stamp, 150_000L))
+        // t=150_001: age 90_001 -> offline. Kill-to-offline <= ~90 s.
+        assertFalse(PresencePolicy.isOnline(true, stamp, 150_001L))
+        // Swipe-away/lock at t=75s instead: online=false (ROUND 95
+        // exit write) -> offline instantly, fresh stamp or not.
+        assertFalse(PresencePolicy.isOnline(false, stamp, 75_000L))
+        // Sanity: the interval itself is the 30 s the writer uses.
+        assertEquals(30_000L, interval)
     }
 }

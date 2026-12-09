@@ -262,6 +262,14 @@ fun HomeScreen() {
     // ROUND 52: the Archived list rides as an overlay of this shell
     // (the note sheet's pattern) — no new destination was added.
     var showArchived by remember { mutableStateOf(false) }
+    // ROUND 95: Back closes the open surface first — the note sheet,
+    // the Archived overlay, the Requests destination — instead of
+    // falling through to the unconditional quickExit BackHandler
+    // above and re-locking the whole app. Registered after it, so
+    // these win while enabled; with none open, Back still quick-exits.
+    BackHandler(enabled = noteTarget != null) { noteTarget = null }
+    BackHandler(enabled = showArchived) { showArchived = false }
+    BackHandler(enabled = dest == 7) { AppState.goTik(0) }
 
     // minimized live call -> CallPill (the file's model; replaces the
     // build-47 FloatingCallWindow, which TikuRoot no longer composes).
@@ -1132,6 +1140,10 @@ fun SettingsScreen() {
                     }
                 },
                 onLogout = {
+                    // ROUND 95: signOut (engine-side) never cleared the
+                    // session flag — drop it here so no live "unlocked"
+                    // survives into the signed-out Welcome.
+                    ChatSession.unlocked = false
                     // ROUND 58: signOut itself retires the FCM token
                     // (FcmTokenSync.clearOnSignOut, inside the engine) —
                     // the Round-15 notify-service stop that used to sit
@@ -1435,6 +1447,8 @@ private fun EditProfilePage(onBack: () -> Unit) {
     val un = username.trim()
     val unOk = un == AppState.myUsername || (un.length >= 3 && avail == true)
     val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        // ROUND 95: pair with the launch-site flag below.
+        ChatSession.expectExternalActivity = false
         if (uri != null) scope.launch {
             val res = runCatching {
                 val bytes = ctx.contentResolver.openInputStream(uri)!!.readBytes()
@@ -1452,7 +1466,12 @@ private fun EditProfilePage(onBack: () -> Unit) {
                 Spacer(Modifier.height(10.dp))
                 Text(
                     "Change photo", color = Rose, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.press { pickPhoto.launch("image/*") }.padding(6.dp), fontFamily = PoppinsFamily,)
+                    // ROUND 95: the system picker backgrounds the app —
+                    // flag it so onStop doesn't re-lock mid-pick.
+                    modifier = Modifier.press {
+                        ChatSession.expectExternalActivity = true
+                        pickPhoto.launch("image/*")
+                    }.padding(6.dp), fontFamily = PoppinsFamily,)
             }
         }
         item {
@@ -1745,6 +1764,8 @@ object EditProfileSheet {
             val scope = rememberCoroutineScope()
             val ctx = LocalContext.current
             val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                // ROUND 95: pair with the launch-site flag below.
+                ChatSession.expectExternalActivity = false
                 if (uri != null) scope.launch {
                     val res = runCatching {
                         val bytes = ctx.contentResolver.openInputStream(uri)!!.readBytes()
@@ -1761,6 +1782,8 @@ object EditProfileSheet {
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp), fontFamily = InterTight,)
                 Pill("Choose from gallery", Modifier.fillMaxWidth().padding(vertical = 6.dp), false) {
+                    // ROUND 95: picker backgrounds the app — don't re-lock mid-pick.
+                    ChatSession.expectExternalActivity = true
                     pick.launch("image/*")
                 }
                 PresetAvatarPicker(dark = true) { bmp ->
@@ -1914,22 +1937,27 @@ object ChangePasswordSheet {
                 PasswordField(cf, { cf = it }, "Confirm new password")
                 Spacer(Modifier.height(16.dp))
                 TikPrimaryButton(if (b) "Changing…" else "Change password", enabled = !b) {
+                    // ROUND 95: trimmed like the gate — the stored
+                    // verifier/backup must match what the gate will
+                    // type back in (see CreatePasswordScreen).
+                    val curT = cur.trim()
+                    val npT = np.trim()
                     when {
-                        SettingsStore.passwordHash(ctx)?.let { Crypto.passwordVerify(cur, it) } != true ->
+                        SettingsStore.passwordHash(ctx)?.let { Crypto.passwordVerify(curT, it) } != true ->
                             AppState.toast("Current password doesn't match")
-                        np.length < 6 -> AppState.toast("New password needs at least 6 characters")
-                        np != cf -> AppState.toast("New passwords don't match")
+                        npT.length < 6 -> AppState.toast("New password needs at least 6 characters")
+                        npT != cf.trim() -> AppState.toast("New passwords don't match")
                         else -> {
                             b = true
                             scope.launch {
                                 val r = runCatching {
                                     val backup = FirebaseEngine.backupBlob()
                                         ?: error("No key backup found for this account.")
-                                    val priv = runCatching { Crypto.backupUnwrap(backup, cur) }
+                                    val priv = runCatching { Crypto.backupUnwrap(backup, curT) }
                                         .getOrElse { error("Couldn't unlock your key with the current password.") }
-                                    val blob = Crypto.backupWrap(priv, np)
+                                    val blob = Crypto.backupWrap(priv, npT)
                                     FirebaseEngine.updateBackupBlob(blob)
-                                    SettingsStore.savePasswordHash(ctx, Crypto.passwordHash(np))
+                                    SettingsStore.savePasswordHash(ctx, Crypto.passwordHash(npT))
                                 }
                                 b = false
                                 if (r.isSuccess) { AppState.closeSheet(); AppState.toast("Password changed") }

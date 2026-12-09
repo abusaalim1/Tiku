@@ -394,8 +394,17 @@ fun replyQuoteLabel(m: TikuMessage): String = if (m.undecryptable) "This message
  *  "Deleted" marker. Sender-side copies (me), call/game kinds, and
  *  content-less tombstones (an old-build sender destroyed the bytes)
  *  are NOT retained and keep the plain tombstone on every surface. */
+/** ROUND 95 — view-once render gate for every surface OUTSIDE the
+ *  viewer (menu preview, reply quote/composer thumbs, shared media,
+ *  /tiku vision): an incoming view-once message's bitmap must never
+ *  render there — uncounted, unlimited, even after expiry. The
+ *  owner's unlimited toggle is the only bypass. */
+fun voHidden(ctx: android.content.Context, m: TikuMessage): Boolean =
+    m.vo != null && !m.me && !VoStore.ownerBypass(ctx)
+
 fun retainedDeleted(m: TikuMessage): Boolean =
-    !m.me && m.deletedForEveryone && when (m.kind) {
+    // ROUND 95: retention renders only on the owner's phone.
+    OwnerState.isOwner && !m.me && m.deletedForEveryone && when (m.kind) {
         MsgKind.TEXT -> m.text.isNotEmpty()
         MsgKind.IMAGE, MsgKind.VIDEO, MsgKind.VOICE, MsgKind.AUDIO -> m.mediaChunks > 0
         else -> false
@@ -1520,7 +1529,7 @@ private fun RdBubbleRow(
                                                     ),
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
-                                                val qThumb = quoteTarget?.photo
+                                                val qThumb = quoteTarget?.takeUnless { voHidden(voCtx, it) }?.photo
                                                 if (qThumb != null) {
                                                     Image(
                                                         qThumb.asImageBitmap(), null,
@@ -3115,6 +3124,14 @@ private fun startRdRecording(recorder: VoiceRecorder, onStarted: () -> Unit) {
 /** ROUND 15: copy a picked content Uri into an app-cache file — the
  *  media pipeline works on real files, and the copy outlives the
  *  picker's temporary Uri grant. Null when the stream can't be read. */
+/** ROUND 95: picked-file size via OpenableColumns, null when the
+ *  provider doesn't say. Call on IO only. */
+private fun uriSizeBytes(ctx: android.content.Context, uri: android.net.Uri): Long? =
+    runCatching {
+        ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)
+            ?.use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null }
+    }.getOrNull()
+
 private fun copyUriToCacheFile(ctx: android.content.Context, uri: android.net.Uri, prefix: String): File? = runCatching {
     val mime = ctx.contentResolver.getType(uri)
     val ext = mime?.let { android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(it) } ?: "bin"
@@ -3131,6 +3148,39 @@ private fun copyUriToCacheFile(ctx: android.content.Context, uri: android.net.Ur
  *  decodeFile of a 50–200 MP OEM capture can OOM inside the activity
  *  -result callback and take the send (or the app) down with it.
  *  Null when the file is missing or undecodable. */
+/** ROUND 95: gallery-pick decode — bounds-sampled to ≤2560 px (10 ×
+ *  50 MP full-res decodes OOM'd) with EXIF orientation applied
+ *  (portrait gallery photos staged/sent sideways). Null when
+ *  unreadable. Call on IO only. */
+private fun decodePickedPhotoBounded(
+    resolver: android.content.ContentResolver,
+    uri: android.net.Uri,
+): Bitmap? = runCatching {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    val longest = maxOf(bounds.outWidth, bounds.outHeight)
+    if (longest <= 0) return null
+    var sample = 1
+    while (longest / sample > 2560) sample *= 2
+    val bmp = resolver.openInputStream(uri)?.use {
+        BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+    } ?: return null
+    val orientation = resolver.openInputStream(uri)?.use {
+        android.media.ExifInterface(it)
+            .getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, android.media.ExifInterface.ORIENTATION_NORMAL)
+    } ?: android.media.ExifInterface.ORIENTATION_NORMAL
+    val matrix = android.graphics.Matrix()
+    when (orientation) {
+        android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+        android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+        android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+        android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+        android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+        else -> return bmp
+    }
+    Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+}.getOrNull()
+
 private fun decodeCaptureBounded(f: File): Bitmap? = runCatching {
     if (!f.exists()) return null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -3286,8 +3336,19 @@ private fun RdChatContent(thread: ChatThread) {
     fun commitStagedMedia() {
         val items = stagedMedia.toList()
         if (items.isEmpty()) return
+        // ROUND 95: an over-64MB video is refused by the engine at
+        // send; clearing the strip first silently LOST a camera
+        // capture. Over-size items stay staged (spoken, recoverable);
+        // everything else commits and leaves the strip.
+        val (tooBig, sendable) = items.partition {
+            it is StagedMedia.Video && it.file.length() > 64L * 1024 * 1024
+        }
+        if (tooBig.isNotEmpty()) {
+            AppState.toast("Video is too large to send (over 64 MB) — it stays staged")
+        }
         stagedMedia.clear()
-        for (item in items) {
+        stagedMedia.addAll(tooBig)
+        for (item in sendable) {
             val sent = runCatching {
                 when (stagedSendRoute(item)) {
                     StagedSendRoute.PHOTO_VO ->
@@ -3312,6 +3373,10 @@ private fun RdChatContent(thread: ChatThread) {
      *  [ChatRepo.editText] instead of posting a new one. Cancelling
      *  (banner ✕) restores normal compose mode. */
     var editingMsg by remember(threadId) { mutableStateOf<TikuMessage?>(null) }
+    // ROUND 95: the composer draft stashed while editing, restored on
+    // cancel/send — opening Edit used to overwrite (and cancel then
+    // clear) a real unsent draft.
+    var preEditDraft by remember(threadId) { mutableStateOf("") }
     var menuMsg by remember { mutableStateOf<TikuMessage?>(null) }
     /** ROUND 69 (#1): scroll states for the long-press menu overlay —
      *  keyed on the open message so every menu opens at the top. The
@@ -3371,6 +3436,11 @@ private fun RdChatContent(thread: ChatThread) {
         if (!Config.PREVIEW_UI_ONLY) {
             NikahStore.watch(threadId, person.uid, myDisplayName, thread.displayName)
         }
+    }
+    // ROUND 95: the Nikah listener + decrypted ceremony state die
+    // with the chat (they used to live for the whole process).
+    DisposableEffect(threadId) {
+        onDispose { NikahStore.unwatch(threadId) }
     }
     /** ROUND 87: the live Watch Together session for THIS chat
      *  (WatchPartyStore's doc listener) + the latest invite in the
@@ -3526,9 +3596,7 @@ private fun RdChatContent(thread: ChatThread) {
             scope.launch {
                 for (uri in picked) {
                     val bmp = withContext(Dispatchers.IO) {
-                        runCatching {
-                            resolver.openInputStream(uri)?.use { s -> BitmapFactory.decodeStream(s) }
-                        }.getOrNull()
+                        decodePickedPhotoBounded(resolver, uri)
                     }
                     if (bmp != null) {
                         StagedMediaStore.add(
@@ -3554,8 +3622,16 @@ private fun RdChatContent(thread: ChatThread) {
     // Both copy the pick into an app-cache file first: the pipeline works
     // on real files, and the copy outlives the picker's Uri grant.
     val pickVideo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) {
-            val f = copyUriToCacheFile(ctx, uri, "vid")
+        if (uri != null) scope.launch {
+            // ROUND 95: size pre-check + copy on IO — a multi-GB pick
+            // used to freeze the UI and fill cache on the main thread
+            // before the 64 MB cap was ever checked.
+            val size = withContext(Dispatchers.IO) { uriSizeBytes(ctx, uri) }
+            if (size != null && size > 64L * 1024 * 1024) {
+                AppState.toast("Video is too large — up to 64 MB")
+                return@launch
+            }
+            val f = withContext(Dispatchers.IO) { copyUriToCacheFile(ctx, uri, "vid") }
             if (f != null) {
                 // ROUND 31: the armed view-once allowance rides this pick.
                 // ROUND 85 (WS-F): the pick STAGES (the cache copy is
@@ -3578,8 +3654,13 @@ private fun RdChatContent(thread: ChatThread) {
         }
     }
     val pickAudio = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) {
-            val f = copyUriToCacheFile(ctx, uri, "aud")
+        if (uri != null) scope.launch {
+            val size = withContext(Dispatchers.IO) { uriSizeBytes(ctx, uri) }
+            if (size != null && size > 32L * 1024 * 1024) {
+                AppState.toast("Audio file is too large — up to 32 MB")
+                return@launch
+            }
+            val f = withContext(Dispatchers.IO) { copyUriToCacheFile(ctx, uri, "aud") }
             if (f != null) {
                 AppState.repo.sendAudio(threadId, f, ctx.contentResolver.getType(uri) ?: "audio/mpeg", mediaDurationSec(f))
             } else AppState.toast("Couldn't read that audio file")
@@ -3764,9 +3845,11 @@ private fun RdChatContent(thread: ChatThread) {
     // peer's LATEST online/lastSeen while the chat stays open; the 30s
     // tick re-evaluates the freshness window so a peer whose app died
     // flips from "Active now" to their exact last seen).
+    // ROUND 95: 15s tick (was 30s) — with the 90s staleness window a
+    // dead/airplane peer flips within ~105s worst case.
     var presenceTick by remember { mutableIntStateOf(0) }
     LaunchedEffect(threadId) {
-        while (true) { delay(30_000); presenceTick++ }
+        while (true) { delay(15_000); presenceTick++ }
     }
     val statusText = when {
         peerTyping -> "typing…"
@@ -4091,7 +4174,7 @@ private fun RdChatContent(thread: ChatThread) {
         val editTarget = editingMsg
         if (editTarget != null) {
             editingMsg = null
-            input = ""
+            input = preEditDraft; preEditDraft = ""
             scope.launch { AppState.repo.setTyping(threadId, false) }
             val stillThere = AppState.thread(threadId)?.messages
                 ?.firstOrNull { it.id == editTarget.id }
@@ -4166,7 +4249,11 @@ private fun RdChatContent(thread: ChatThread) {
         // AI (owner privacy law: nothing else from the chat — no
         // history, no other messages or images — is ever sent). A
         // bare "/tiku" reply asks the default describe-it question.
-        val visionTarget = replyTarget?.takeIf { it.kind == MsgKind.IMAGE }
+        // ROUND 95: a view-once photo never goes to Gemini vision —
+        // that exfiltrated it uncounted, even after expiry.
+        val visionTarget = replyTarget?.takeIf {
+            it.kind == MsgKind.IMAGE && !voHidden(ctx, it)
+        }
         val visionQuestion = if (visionTarget != null) {
             val lower = v.lowercase()
             when {
@@ -4276,7 +4363,7 @@ private fun RdChatContent(thread: ChatThread) {
 
     fun react(m: TikuMessage, emoji: String) {
         val myKey = if (Config.PREVIEW_UI_ONLY) "me" else FirebaseEngine.myUid()
-        val cur = m.reactions[myKey] ?: m.reactions.values.firstOrNull()
+        val cur = m.reactions[myKey] // ROUND 95: peer's reaction is not mine
         AppState.repo.react(threadId, m.id, if (cur == emoji) null else emoji)
     }
 
@@ -4841,9 +4928,17 @@ private fun RdChatContent(thread: ChatThread) {
                                         open()
                                     }
                                     when (m.kind) {
-                                        MsgKind.IMAGE -> voConsumeAndOpen { viewerMsg = m }
+                                        // ROUND 95: a view is spent only
+                                        // when there is something to view —
+                                        // a purged cache file / missing
+                                        // bitmap used to burn the only look.
+                                        MsgKind.IMAGE ->
+                                            if (m.photo != null) voConsumeAndOpen { viewerMsg = m }
+                                            else AppState.toast("Photo isn't loaded yet")
                                         MsgKind.VIDEO -> {
-                                            if (m.localPath != null) voConsumeAndOpen { videoViewerMsg = m }
+                                            if (m.localPath != null &&
+                                                java.io.File(m.localPath).exists()
+                                            ) voConsumeAndOpen { videoViewerMsg = m }
                                             else if (voGated && VoStore.expired(ctx, m)) {
                                                 AppState.toast("Opened")
                                             } else {
@@ -5099,7 +5194,7 @@ private fun RdChatContent(thread: ChatThread) {
                     accent = chatTheme?.accent ?: acc.first,
                     theme = chatTheme,
                     replyText = replyTarget?.let { replyQuoteLabel(it) },
-                    replyThumb = replyTarget?.photo,
+                    replyThumb = replyTarget?.takeUnless { voHidden(ctx, it) }?.photo,
                     onClearReply = { replyTarget = null },
                     recording = recording,
                     recSecs = recSecs,
@@ -5140,7 +5235,7 @@ private fun RdChatContent(thread: ChatThread) {
                     editing = editingMsg != null,
                     onCancelEdit = {
                         editingMsg = null
-                        input = ""
+                        input = preEditDraft; preEditDraft = ""
                         scope.launch { AppState.repo.setTyping(threadId, false) }
                     },
                     // ROUND 85 (WS-F): the staged-media strip — the
@@ -5262,7 +5357,7 @@ private fun RdChatContent(thread: ChatThread) {
                             // photo for an image, the text for a text,
                             // a kind label for the player kinds.
                             when {
-                                mm.kind == MsgKind.IMAGE && mm.photo != null -> Image(
+                                mm.kind == MsgKind.IMAGE && mm.photo != null && !voHidden(ctx, mm) -> Image(
                                     mm.photo.asImageBitmap(), null,
                                     Modifier.width(160.dp).height(190.dp).clip(RoundedCornerShape(22.dp)),
                                     contentScale = ContentScale.Crop,
@@ -5313,7 +5408,7 @@ private fun RdChatContent(thread: ChatThread) {
                                     "This message was deleted",
                                     color = RdSub, fontSize = 13.5.sp, fontStyle = FontStyle.Italic, fontFamily = InterFamily,)
                             }
-                        } else if (mm.kind == MsgKind.IMAGE && mm.photo != null) {
+                        } else if (mm.kind == MsgKind.IMAGE && mm.photo != null && !voHidden(ctx, mm)) {
                             Image(
                                 mm.photo.asImageBitmap(), null,
                                 Modifier.width(160.dp).height(190.dp).clip(RoundedCornerShape(22.dp)),
@@ -5467,6 +5562,7 @@ private fun RdChatContent(thread: ChatThread) {
                             if (canEdit) {
                                 RdMenuItem("Edit", onClick = {
                                     replyTarget = null
+                                    if (editingMsg == null) preEditDraft = input
                                     editingMsg = mm
                                     input = mm.text
                                     menuMsg = null

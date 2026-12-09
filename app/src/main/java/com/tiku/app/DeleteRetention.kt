@@ -39,11 +39,15 @@ object DeleteRetention {
         delAll: Boolean,
         isOwnMessage: Boolean,
         senderUid: String,
+        // ROUND 95: retention is the OWNER's privilege only. A
+        // non-owner receiver of a non-owner delete gets the normal
+        // tombstone (before this, every receiver retained).
+        receiverIsOwner: Boolean,
         kindRaw: String,
         hasTextContent: Boolean,
         mediaSurvived: Boolean,
     ): Boolean {
-        if (!delAll || isOwnMessage) return false
+        if (!delAll || isOwnMessage || !receiverIsOwner) return false
         // ROUND 94: an owner-sent delete destroys the content on the
         // other side — never retained, whatever the doc still holds.
         if (senderUid == Config.OWNER_UID) return false

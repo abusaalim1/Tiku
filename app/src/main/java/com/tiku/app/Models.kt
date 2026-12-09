@@ -490,17 +490,21 @@ data class Person(
  *   online (foreground AND background, while the process lives).
  * - A peer reads "online" only while the freshest stamp (hbAt, falling
  *   back to lastSeen for old docs/builds) is within STALE_MS.
- * - STALE_MS = 2 × interval: exactly one missed 60 s tick is tolerated
- *   (a tick at t, the next at t+60 missed, the one at t+120 landing
- *   keeps the stamp ≤120 s old throughout); two consecutive missed
- *   ticks flip the peer offline, and a killed process (stamp frozen)
- *   flips offline 60–180 s after the kill (typically ~120 s) instead
- *   of today's ~3–4 min. An explicit online=false write is instant —
- *   it never waits on this window.
+ * - ROUND 95 tightened the window (owner: close/offline must show
+ *   fast): heartbeat 30 s, STALE_MS = 3 × interval = 90 s — two
+ *   consecutive missed ticks tolerated (a tick at t, t+30 and t+60
+ *   missed, the t+90 landing keeps the stamp ≤90 s old throughout);
+ *   a killed/airplane process (stamp frozen) flips offline within
+ *   ~90 s + the reader's 15 s ticker. A real exit (swipe-away,
+ *   lock, sign-out) writes online=false explicitly and is instant —
+ *   it never waits on this window. The honest trade-off: a phone
+ *   minimized into deep Doze can have its heartbeat network deferred
+ *   past 90 s and read offline until the next tick lands; that was
+ *   already true at the old 120 s window, just sooner now.
  */
 object PresencePolicy {
-    const val HEARTBEAT_INTERVAL_MS = 60_000L
-    const val STALE_MS = 120_000L
+    const val HEARTBEAT_INTERVAL_MS = 30_000L
+    const val STALE_MS = 90_000L
 
     /** Freshest heartbeat stamp for a peer: hbAt when present, else the
      *  legacy lastSeen stamp; 0L means "no stamp at all" (old build /

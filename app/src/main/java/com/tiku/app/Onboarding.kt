@@ -159,7 +159,13 @@ fun strengthOf(p: String): Int =
 
 @Composable
 fun CreatePasswordScreen() {
-    androidx.activity.compose.BackHandler { AppState.go(Screen.Facade) }
+    // ROUND 95: Back goes to Welcome, not the facade — this screen is
+    // reached signed-in with no journal yet, and from the facade the
+    // episode box has nothing to verify a new account against (and
+    // hides its sign-in while signed in): the user was stranded.
+    // Welcome's Google button re-runs the post-auth routing, which
+    // lands a still-new account right back here. No sign-out.
+    androidx.activity.compose.BackHandler { AppState.go(Screen.Welcome) }
     val settings = tikuSettings().value
     val pal = LocalPalette.current
     var p1 by remember { mutableStateOf("") }
@@ -167,7 +173,10 @@ fun CreatePasswordScreen() {
     var busy by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf("") }
     val n = strengthOf(p1)
-    val match = p2.isNotEmpty() && p1 == p2
+    // ROUND 95: the gate trims its input, so creation trims too —
+    // compare/store the trimmed password, or a password set with
+    // stray edge spaces could never be typed back in at the gate.
+    val match = p2.isNotEmpty() && p1.trim() == p2.trim()
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     FormScaffold("Lock your journal", "Set a password only you know — your journal and everything inside it stays yours.") {
@@ -194,7 +203,7 @@ fun CreatePasswordScreen() {
             Spacer(Modifier.height(8.dp))
         }
         Spacer(Modifier.weight(1f))
-        PrimaryButton(if (busy) "Saving…" else "Continue", enabled = p1.length >= 8 && match && !busy, modifier = Modifier.fillMaxWidth()) {
+        PrimaryButton(if (busy) "Saving…" else "Continue", enabled = p1.trim().length >= 8 && match && !busy, modifier = Modifier.fillMaxWidth()) {
             busy = true
             saveError = ""
             scope.launch {
@@ -202,15 +211,16 @@ fun CreatePasswordScreen() {
                 // verifier saved on this phone must accept THIS password, or
                 // setup stops HERE with a plain error. Onboarding must never
                 // reach a gate that rejects the password just set.
+                val pw = p1.trim()
                 val ok = withContext(Dispatchers.Default) {
-                    val hash = Crypto.passwordHash(p1)
+                    val hash = Crypto.passwordHash(pw)
                     SettingsStore.savePasswordHash(ctx, hash)
                     val stored = SettingsStore.passwordHash(ctx)
                     stored == hash && Crypto.hashWellFormed(stored) &&
-                        Crypto.passwordVerify(p1, stored)
+                        Crypto.passwordVerify(pw, stored)
                 }
                 if (ok) {
-                    AppState.pendingPassword = p1
+                    AppState.pendingPassword = pw
                     AppState.go(Screen.ProfileSetup)
                 } else {
                     busy = false
@@ -245,7 +255,8 @@ fun RecoveryRestoreForm(onRestored: (cloudUpdated: Boolean) -> Unit) {
     LaunchedEffect(lockRemainingMs) {
         while (lockRemainingMs > 0) { delay(500); lockRemainingMs = GateGuard.lockedRemainingMs(ctx) }
     }
-    val match = cf.isNotEmpty() && np == cf
+    // ROUND 95: trimmed like the gate (see CreatePasswordScreen).
+    val match = cf.isNotEmpty() && np.trim() == cf.trim()
     PasswordField(code, { code = it; error = "" }, "Recovery key")
     Spacer(Modifier.height(14.dp))
     PasswordField(np, { np = it; error = "" }, "New password")
@@ -266,13 +277,13 @@ fun RecoveryRestoreForm(onRestored: (cloudUpdated: Boolean) -> Unit) {
     Spacer(Modifier.height(16.dp))
     PrimaryButton(
         if (busy) "Restoring…" else "Restore with my recovery key",
-        enabled = code.isNotBlank() && np.length >= 8 && match && !busy && lockRemainingMs <= 0,
+        enabled = code.isNotBlank() && np.trim().length >= 8 && match && !busy && lockRemainingMs <= 0,
         modifier = Modifier.fillMaxWidth(),
     ) {
         busy = true
         error = ""
         scope.launch {
-            when (val r = FirebaseEngine.restoreWithRecoveryKey(ctx, code, np)) {
+            when (val r = FirebaseEngine.restoreWithRecoveryKey(ctx, code, np.trim())) {
                 is FirebaseEngine.RecoveryResult.Ok -> {
                     GateGuard.reset(ctx)
                     onRestored(r.cloudUpdated)
@@ -339,16 +350,19 @@ fun RestorePasswordScreen() {
                 FirebaseEngine.setPresence(true)
                 AppState.toast(if (cloudUpdated) "Journal restored — welcome back"
                     else "Journal restored on this phone — the cloud backup updates when you're back online")
+                // ROUND 95: a Home landing IS an unlocked session —
+                // without this, backgrounding never re-locked it.
+                ChatSession.unlocked = true
                 AppState.go(Screen.Home)
             }
         }
         Spacer(Modifier.weight(1f))
-        if (!recOpen) PrimaryButton(if (busy) "Restoring…" else "Restore my journal", enabled = pw.isNotEmpty() && !busy && lockRemainingMs <= 0, modifier = Modifier.fillMaxWidth()) {
+        if (!recOpen) PrimaryButton(if (busy) "Restoring…" else "Restore my journal", enabled = pw.isNotBlank() && !busy && lockRemainingMs <= 0, modifier = Modifier.fillMaxWidth()) {
             busy = true
             scope.launch {
                 // outcomes are DISTINCT (owner Bug 0): a genuinely wrong password
                 // is never confused with a missing backup / server refusal.
-                when (val r = FirebaseEngine.restoreFromBackup(ctx, pw)) {
+                when (val r = FirebaseEngine.restoreFromBackup(ctx, pw.trim())) {
                     is FirebaseEngine.RestoreResult.Ok -> {
                         GateGuard.reset(ctx)
                         ctx.getSharedPreferences("tiku_prefs", android.content.Context.MODE_PRIVATE)
@@ -356,6 +370,8 @@ fun RestorePasswordScreen() {
                         FirebaseEngine.start(ctx)
                         FirebaseEngine.loadMyProfile()
                         FirebaseEngine.setPresence(true)
+                        // ROUND 95: Home landing = unlocked session.
+                        ChatSession.unlocked = true
                         AppState.go(Screen.Home)
                     }
                     is FirebaseEngine.RestoreResult.WrongPassword -> {
@@ -451,7 +467,8 @@ private fun ResetPasswordRewrap() {
     var note by remember { mutableStateOf("") }
     var p1 by remember { mutableStateOf("") }
     var p2 by remember { mutableStateOf("") }
-    val match = p2.isNotEmpty() && p1 == p2
+    // ROUND 95: trimmed like the gate (see CreatePasswordScreen).
+    val match = p2.isNotEmpty() && p1.trim() == p2.trim()
     // captured ONCE: the account this device's journal belongs to — a mistaken
     // account switch during re-auth must not be able to move these goalposts
     val expectedUid = remember { FirebaseEngine.uid }
@@ -503,11 +520,11 @@ private fun ResetPasswordRewrap() {
                 color = if (note.isNotEmpty()) pal.danger else pal.sub, fontFamily = PoppinsFamily)
             Spacer(Modifier.weight(1f))
             PrimaryButton(if (busy) "Resetting…" else "Set new password",
-                enabled = p1.length >= 8 && match && !busy, modifier = Modifier.fillMaxWidth()) {
+                enabled = p1.trim().length >= 8 && match && !busy, modifier = Modifier.fillMaxWidth()) {
                 busy = true
                 note = ""
                 scope.launch {
-                    val r = FirebaseEngine.resetBackupPassword(ctx, p1)
+                    val r = FirebaseEngine.resetBackupPassword(ctx, p1.trim())
                     if (r.isSuccess) {
                         ctx.getSharedPreferences("tiku_prefs", android.content.Context.MODE_PRIVATE)
                             .edit().putBoolean("onboarded", true).apply()
@@ -691,7 +708,9 @@ private fun ResetPasswordFreshStart() {
 
 @Composable
 fun ProfileSetupScreen() {
-    androidx.activity.compose.BackHandler { AppState.go(Screen.Facade) }
+    // ROUND 95: Back to Welcome, not the facade — signed-in with no
+    // journal yet, the facade stranded setup (see CreatePasswordScreen).
+    androidx.activity.compose.BackHandler { AppState.go(Screen.Welcome) }
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val settings = tikuSettings().value
@@ -824,6 +843,8 @@ fun ProfileSetupScreen() {
             if (Config.PREVIEW_UI_ONLY) {
                 ctx.getSharedPreferences("tiku_prefs", android.content.Context.MODE_PRIVATE)
                     .edit().putBoolean("onboarded", true).apply()
+                // ROUND 95: Home landing = unlocked session.
+                ChatSession.unlocked = true
                 AppState.go(Screen.Home)
                 AppState.toast("Welcome to Tiku")
             } else {
@@ -834,12 +855,20 @@ fun ProfileSetupScreen() {
                         bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)
                         out.toByteArray()
                     }
-                    val res = FirebaseEngine.finishNewUser(ctx, AppState.pendingPassword, username, avatarBytes)
-                    AppState.pendingPassword = ""
+                    val res = FirebaseEngine.finishNewUser(ctx, AppState.pendingPassword.trim(), username, avatarBytes)
                     if (res.isSuccess) {
+                        // ROUND 95: pendingPassword clears only once
+                        // setup has actually succeeded — clearing it
+                        // before the result was known left a failed
+                        // setup with nothing to retry Continue with.
+                        AppState.pendingPassword = ""
                         ctx.getSharedPreferences("tiku_prefs", android.content.Context.MODE_PRIVATE)
                             .edit().putBoolean("onboarded", true).apply()
                         FirebaseEngine.start(ctx)
+                        // ROUND 95: the session is live from here
+                        // (recovery-key stage included) — backgrounding
+                        // after the Home landing must re-lock it.
+                        ChatSession.unlocked = true
                         // ROUND 51: show the recovery key ONCE before
                         // Home — setup is not complete until the user
                         // confirms they saved it. (An empty stash —
@@ -939,6 +968,8 @@ private fun RecoveryKeyShowStage() {
         Spacer(Modifier.weight(1f))
         PrimaryButton("Continue", enabled = confirmed, modifier = Modifier.fillMaxWidth()) {
             AppState.pendingRecoveryCode = ""
+            // ROUND 95: Home landing = unlocked session.
+            ChatSession.unlocked = true
             AppState.go(Screen.Home)
             AppState.toast("Welcome to Tiku")
         }

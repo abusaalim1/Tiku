@@ -98,11 +98,22 @@ class VoicePlayer {
     fun toggle(key: String, file: File, onDone: () -> Unit) {
         if (playingKey == key) { stop(); onDone(); return }
         stop()
-        mp = MediaPlayer().apply {
-            setDataSource(file.absolutePath)
-            setOnCompletionListener { stop(); onDone() }
-            prepare(); start()
+        // ROUND 95: prepare() on a husk/corrupt file threw uncaught
+        // (crash) and leaked the half-built player. Fail soft: the
+        // caller sees completion immediately and can re-fetch.
+        val player = MediaPlayer()
+        val ok = runCatching {
+            player.setDataSource(file.absolutePath)
+            player.setOnCompletionListener { stop(); onDone() }
+            player.prepare(); player.start()
+            true
+        }.getOrDefault(false)
+        if (!ok) {
+            runCatching { player.release() }
+            onDone()
+            return
         }
+        mp = player
         playingKey = key
     }
 

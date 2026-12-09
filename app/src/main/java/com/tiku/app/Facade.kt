@@ -770,16 +770,41 @@ private suspend fun episodeAttempt(ctx: android.content.Context, raw: String): E
     if (!FirebaseEngine.signedIn) return EpisodeAttempt.SEARCH
     val onboarded = ctx.getSharedPreferences("tiku_prefs", android.content.Context.MODE_PRIVATE)
         .getBoolean("onboarded", false)
-    if (onboarded) {
+    // ROUND 95: ONE GateGuard failure per attempt, however many probes
+    // below reject the input — a single wrong guess used to record
+    // 2-3 failures (verifier + recovery + restore) and trip the
+    // lockout two or three times too fast. The decoy is unchanged.
+    var failureRecorded = false
+    fun recordFailureOnce() {
+        if (!failureRecorded) {
+            failureRecorded = true
+            GateGuard.recordFailure(ctx)
+        }
+    }
+    // ROUND 95: the verifier runs whenever this device's local
+    // identity belongs to the signed-in account — NOT only while
+    // [onboarded]. signOut clears onboarded but keeps the identity
+    // and verifier, so gating (i) on onboarded (and (iii) on holding
+    // NO identity) locked a logged-out account out permanently: the
+    // correct password decoyed forever. A verified password also
+    // restores the onboarded flag signOut cleared. An identity bound
+    // to a DIFFERENT uid never reaches the verifier — its hash is
+    // that other account's secret.
+    val localUid = FirebaseEngine.localIdentityUid(ctx)
+    if (localUid.isNotEmpty() && localUid == FirebaseEngine.uid) {
         // (i) the journal password, via the existing verifier.
         val hash = SettingsStore.passwordHash(ctx)
         if (hash != null && Crypto.hashWellFormed(hash)) {
             val ok = withContext(Dispatchers.Default) { Crypto.passwordVerify(input, hash) }
             if (ok) {
+                if (!onboarded) {
+                    ctx.getSharedPreferences("tiku_prefs", android.content.Context.MODE_PRIVATE)
+                        .edit().putBoolean("onboarded", true).apply()
+                }
                 GateGuard.reset(ctx)
                 return EpisodeAttempt.UNLOCK
             }
-            GateGuard.recordFailure(ctx)
+            recordFailureOnce()
         }
     }
     // (ii) a recovery code, probed against the cloud keyRecovery blob.
@@ -793,7 +818,7 @@ private suspend fun episodeAttempt(ctx: android.content.Context, raw: String): E
                 GateGuard.reset(ctx)
                 return EpisodeAttempt.RECOVERY
             }
-            GateGuard.recordFailure(ctx)
+            recordFailureOnce()
         }
     }
     // (iii) ROUND 55: a device holding no local identity yet (fresh
@@ -802,7 +827,13 @@ private suspend fun episodeAttempt(ctx: android.content.Context, raw: String): E
     // is the verification (AES-GCM tag): restoreFromBackup installs
     // the identity locally only when the password genuinely opens
     // the blob, so a success here is exactly as strong as step (i).
-    if (!FirebaseEngine.hasLocalIdentity(ctx)) {
+    // ROUND 95: the same restore also runs when the identity on this
+    // device belongs to a DIFFERENT account (or predates uid binding,
+    // localUid == "") — the signed-in account's own backup is the
+    // only way in for it, and a genuine open replaces the stale
+    // identity with this account's. Same-uid identity never reaches
+    // here: step (i) already judged the password.
+    if (localUid != FirebaseEngine.uid) {
         when (FirebaseEngine.restoreFromBackup(ctx, input)) {
             is FirebaseEngine.RestoreResult.Ok -> {
                 ctx.getSharedPreferences("tiku_prefs", android.content.Context.MODE_PRIVATE)
@@ -810,7 +841,7 @@ private suspend fun episodeAttempt(ctx: android.content.Context, raw: String): E
                 GateGuard.reset(ctx)
                 return EpisodeAttempt.UNLOCK
             }
-            is FirebaseEngine.RestoreResult.WrongPassword -> GateGuard.recordFailure(ctx)
+            is FirebaseEngine.RestoreResult.WrongPassword -> recordFailureOnce()
             is FirebaseEngine.RestoreResult.Unavailable -> Unit // no backup / offline → decoy
         }
     }

@@ -986,8 +986,13 @@ private fun NkStepMahr(
     var customMode by remember { mutableStateOf(false) }
     var customText by remember { mutableStateOf("") }
     var customTouched by remember { mutableStateOf(false) }
-    LaunchedEffect(customText) {
-        if (iAmGroom && customMode && customTouched) {
+    // ROUND 95: keyed on customMode/phase too — switching to a chip
+    // or proposing cancels the pending debounced custom pick instead
+    // of letting it overwrite the later choice 600 ms on.
+    LaunchedEffect(customText, customMode, state.mahrPhase, state.step) {
+        if (iAmGroom && customMode && customTouched &&
+            state.step == NikahSteps.MAHR && state.mahrPhase == "picking"
+        ) {
             delay(600)
             cb.onPickMahr(customText.trim())
         }
@@ -2023,9 +2028,13 @@ fun NikahCertificateOverlay(k: NikahKeepsake, onClose: () -> Unit) {
 fun NikahInviteRow(
     m: TikuMessage, session: NikahUiState?, peerName: String, onOpen: () -> Unit,
 ) {
+    // ROUND 95: the live session status applies only to ITS OWN
+    // invite card — an older invite must not flip to the current
+    // ceremony's done/cancelled state.
+    val ownSession = session?.takeIf { it.inviteMsgId == m.id }
     val stateText = when {
-        m.nikahState == "cancelled" || session?.status == "cancelled" -> "cancelled"
-        m.nikahState == "done" || session?.status == "done" -> "done"
+        m.nikahState == "cancelled" || ownSession?.status == "cancelled" -> "cancelled"
+        m.nikahState == "done" || ownSession?.status == "done" -> "done"
         else -> "active"
     }
     Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {

@@ -70,7 +70,7 @@ object VoStore {
     fun consumeOpen(ctx: Context, msgId: String): Int {
         val p = viewPrefs(ctx)
         val n = p.getInt("c_$msgId", 0) + 1
-        p.edit().putInt("c_$msgId", n).apply()
+        p.edit().putInt("c_$msgId", n).commit() // ROUND 95: durable count — apply() could lose it on force-kill, granting an extra view
         stateVersion++
         return n
     }

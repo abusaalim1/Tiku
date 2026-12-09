@@ -494,11 +494,19 @@ fun UpdateDownloadUi() {
             }
         }
         UpdateDownloader.Phase.OpeningInstaller -> {
+            // ROUND 95: if the installer was cancelled (or its launch
+            // was suppressed while backgrounded) this phase used to be
+            // a dead end. The Install pill re-fires it.
             Text(
                 "Opening the installer…",
                 color = Sub, fontSize = 13.sp,
                 modifier = Modifier.padding(top = 16.dp), fontFamily = PoppinsFamily,
             )
+            Row(Modifier.padding(top = 12.dp)) {
+                Pill("Install", Modifier.weight(1f), accent = true) {
+                    UpdateDownloader.install(ctx)
+                }
+            }
         }
     }
 }
