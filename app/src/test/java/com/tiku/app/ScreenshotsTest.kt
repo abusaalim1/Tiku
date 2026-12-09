@@ -3868,7 +3868,12 @@ class ScreenshotsTest {
         // customisation sheet exited the whole AI chat. One Back must
         // close the sheet and stay in the chat.
         AppState.go(Screen.TikaBot)
-        frame { TikaBotScreen() }
+        var dispatcher: androidx.activity.OnBackPressedDispatcher? = null
+        frame {
+            dispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+                .current?.onBackPressedDispatcher
+            TikaBotScreen()
+        }
         composeRule.waitForIdle()
         AppState.sheet {
             androidx.compose.material3.Text("Chat theme")
@@ -3878,7 +3883,7 @@ class ScreenshotsTest {
             "customisation sheet must be open",
             AppState.sheetContent != null,
         )
-        composeRule.activity.onBackPressedDispatcher.onBackPressed()
+        composeRule.runOnIdle { dispatcher?.onBackPressed() }
         composeRule.waitForIdle()
         org.junit.Assert.assertTrue(
             "one Back must close the sheet",
