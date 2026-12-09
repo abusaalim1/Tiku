@@ -4015,6 +4015,17 @@ class ScreenshotsTest {
             composeRule.mainClock.advanceTimeBy(1200)
             composeRule.waitForIdle()
 
+            org.junit.Assert.assertEquals(
+                "exactly three day headings; legacy entries earn none",
+                3,
+                composeRule.onAllNodesWithTag("time_separator")
+                    .fetchSemanticsNodes().size,
+            )
+            org.junit.Assert.assertTrue(
+                "legacy entries must not be dressed as a 1970 date",
+                composeRule.onAllNodesWithText("1970", substring = true)
+                    .fetchSemanticsNodes().isEmpty(),
+            )
             val twoDaysLabel = chatDaySeparatorLabel(
                 0L, twoDaysAgo, System.currentTimeMillis(),
             )!!
@@ -4033,6 +4044,10 @@ class ScreenshotsTest {
             )
             composeRule.onNode(hasScrollAction())
                 .performScrollToNode(hasText("R97 last timed line"))
+            composeRule.waitForIdle()
+            // Bring the WHOLE last bubble (text + clock) into frame,
+            // not just its text line at the viewport edge.
+            composeRule.onNode(hasScrollAction()).performTouchInput { swipeUp() }
             composeRule.waitForIdle()
             for (label in listOf("Yesterday ·", "Today ·")) {
                 org.junit.Assert.assertTrue(
