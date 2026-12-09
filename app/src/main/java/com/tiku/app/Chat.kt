@@ -1085,6 +1085,43 @@ internal fun timeSeparatorLabel(prevTsMs: Long, tsMs: Long, nowMs: Long): String
     }
 }
 
+/** ROUND 97 — a real per-message wall clock, or 0 when the value is
+ *  absent / an old AiShare order index. Companion histories written
+ *  before this round carry no clock and old shared snapshots carry
+ *  only 0..499 indices; neither may be dressed up as a date. */
+internal fun messageClockMs(tsMs: Long): Long =
+    if (tsMs >= 946_684_800_000L) tsMs else 0L
+
+/** ROUND 97 — the companion/shared-reader clock inside a bubble. */
+internal fun chatClockLabel(tsMs: Long): String? {
+    val clockMs = messageClockMs(tsMs)
+    if (clockMs <= 0L) return null
+    return SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(clockMs))
+}
+
+/** ROUND 97 — explicit day heading for the companion and shared AI
+ *  transcript. Unlike the 1:1 IG separator above, this names the day
+ *  on the first timestamped message and at every calendar-day change;
+ *  each bubble separately carries its clock. Untimestamped legacy
+ *  entries earn no heading and never acquire an invented date. */
+internal fun chatDaySeparatorLabel(prevTsMs: Long, tsMs: Long, nowMs: Long): String? {
+    val clockMs = messageClockMs(tsMs)
+    if (clockMs <= 0L) return null
+    fun epochDay(ms: Long): Long {
+        val c = Calendar.getInstance().apply { timeInMillis = ms }
+        val local = ms + c.get(Calendar.ZONE_OFFSET) + c.get(Calendar.DST_OFFSET)
+        return Math.floorDiv(local, 86_400_000L)
+    }
+    val prevClockMs = messageClockMs(prevTsMs)
+    if (prevClockMs > 0L && epochDay(prevClockMs) == epochDay(clockMs)) return null
+    val date = SimpleDateFormat("d MMM yyyy", Locale.getDefault()).format(Date(clockMs))
+    return when (epochDay(nowMs) - epochDay(clockMs)) {
+        0L -> "Today · $date"
+        1L -> "Yesterday · $date"
+        else -> "${SimpleDateFormat("EEEE", Locale.getDefault()).format(Date(clockMs))} · $date"
+    }
+}
+
 /** ROUND 78 (WS-2): the separator's rendering — one small centred
  *  muted label, in the unread divider's family (same InterTight face,
  *  plain text rather than a pill: IG's current form). It rides INSIDE
@@ -1092,7 +1129,7 @@ internal fun timeSeparatorLabel(prevTsMs: Long, tsMs: Long, nowMs: Long): String
  *  list's item count, keys and every scroll index stay exactly as
  *  they were — nothing about scroll, anchoring or pagination moves. */
 @Composable
-private fun RdTimeSeparator(label: String) {
+internal fun RdTimeSeparator(label: String) {
     Box(
         Modifier.fillMaxWidth().padding(vertical = 6.dp),
         contentAlignment = Alignment.Center,

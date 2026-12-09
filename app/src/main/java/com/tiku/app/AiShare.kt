@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -825,10 +826,12 @@ fun AiChatsPage(onBack: () -> Unit) {
 }
 
 /** OWNER: one shared snapshot, read-only, dressed like a chat and
- *  clearly labelled whose it is and when it was shared. The
- *  entries' tsMs is the sharer's local send-order stamp (the local
- *  store keeps no per-message clock) — rows therefore carry no
- *  timestamps; order is the transcript's own. */
+ *  clearly labelled whose it is and when it was shared. ROUND 97:
+ *  entries approved from an updated sharer carry each message's real
+ *  local wall-clock in tsMs, rendered as explicit day headings plus
+ *  the clock inside every bubble. Older snapshots used tsMs as a
+ *  tiny order index (and legacy local messages use 0); those render
+ *  exactly as before, with no invented day or time. */
 @Composable
 private fun AiSharedTranscriptPage(copy: AiShare.SharedCopy, onBack: () -> Unit) {
     val live by AiShare.shared.collectAsState()
@@ -872,28 +875,52 @@ private fun AiSharedTranscriptPage(copy: AiShare.SharedCopy, onBack: () -> Unit)
                 )
             }
         } else {
-            items(current.entries) { e ->
-                Row(
-                    Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    horizontalArrangement =
-                        if (e.who == "user") Arrangement.End else Arrangement.Start,
-                ) {
-                    Box(
-                        Modifier.widthIn(max = 280.dp)
-                            .clip(RoundedCornerShape(22.dp))
-                            .background(
-                                if (e.who == "user") {
-                                    Brush.linearGradient(listOf(Rose, RoseDeep))
-                                } else {
-                                    SolidColor(CardC)
-                                },
-                            )
-                            .padding(horizontal = 16.dp, vertical = 11.dp),
+            val dayLabels = remember(current.entries) {
+                val nowMs = System.currentTimeMillis()
+                var prevTsMs = 0L
+                current.entries.map { e ->
+                    val label = chatDaySeparatorLabel(prevTsMs, e.tsMs, nowMs)
+                    if (messageClockMs(e.tsMs) > 0L) prevTsMs = e.tsMs
+                    label
+                }
+            }
+            itemsIndexed(current.entries) { idx, e ->
+                Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+                    dayLabels.getOrNull(idx)?.let { RdTimeSeparator(it) }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement =
+                            if (e.who == "user") Arrangement.End else Arrangement.Start,
                     ) {
-                        Text(
-                            e.text, color = Color.White, fontSize = 15.sp,
-                            fontFamily = rememberChatFontFamily(),
-                        )
+                        Box(
+                            Modifier.widthIn(max = 280.dp)
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(
+                                    if (e.who == "user") {
+                                        Brush.linearGradient(listOf(Rose, RoseDeep))
+                                    } else {
+                                        SolidColor(CardC)
+                                    },
+                                )
+                                .padding(horizontal = 16.dp, vertical = 11.dp),
+                        ) {
+                            Column {
+                                Text(
+                                    e.text, color = Color.White, fontSize = 15.sp,
+                                    fontFamily = rememberChatFontFamily(),
+                                )
+                                chatClockLabel(e.tsMs)?.let { clock ->
+                                    Text(
+                                        clock,
+                                        color = Color.White.copy(0.65f),
+                                        fontSize = 10.5.sp,
+                                        fontFamily = PoppinsFamily,
+                                        modifier = Modifier.align(Alignment.End)
+                                            .padding(top = 3.dp),
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

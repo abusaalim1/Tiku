@@ -59,6 +59,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 
 /**
  * UI preview screenshots — rendered headless from the app's REAL Compose code
@@ -3963,6 +3967,146 @@ class ScreenshotsTest {
             OwnerState.previewOverride = null
             AppState.homeSubpageOpen = false
         }
+    }
+
+    @Test fun shot154_sharedAiTranscriptDayAndTime() {
+        // ROUND 97 (owner order): a shared AI chat must show which
+        // day and at what time each message was sent. Legacy entries
+        // (old index stamps) stay plain; real timestamps earn an
+        // explicit day heading above and a clock in the bubble.
+        OwnerState.previewOverride = true
+        try {
+            fun at(daysAgo: Int, hour: Int, minute: Int): Long =
+                Calendar.getInstance().apply {
+                    add(Calendar.DAY_OF_YEAR, -daysAgo)
+                    set(Calendar.HOUR_OF_DAY, hour)
+                    set(Calendar.MINUTE, minute)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }.timeInMillis
+            val twoDaysAgo = at(2, 9, 15)
+            val entries = listOf(
+                AiShare.SharedEntry("bot", "R97 legacy shared line", 0L),
+                AiShare.SharedEntry("user", "R97 legacy reply", 1L),
+                AiShare.SharedEntry("bot", "R97 two days ago line", twoDaysAgo),
+                AiShare.SharedEntry("user", "R97 two days ago reply", at(2, 9, 20)),
+                AiShare.SharedEntry("bot", "R97 yesterday line", at(1, 8, 5)),
+                AiShare.SharedEntry("user", "R97 yesterday reply", at(1, 8, 7)),
+                AiShare.SharedEntry("bot", "R97 today line", at(0, 9, 30)),
+                AiShare.SharedEntry("user", "R97 last timed line", at(0, 9, 32)),
+            )
+            AiShare.previewSeed(
+                people = listOf(Person(uid = "r97u", name = "Demo", username = "demo_user")),
+                shared = mapOf(
+                    "r97u" to AiShare.SharedCopy(
+                        uid = "r97u", username = "demo_user",
+                        sharedMs = System.currentTimeMillis(), entries = entries,
+                    ),
+                ),
+            )
+            AppState.go(Screen.Home)
+            AppState.goTik(3)
+            frame { HomeScreen() }
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithText("AI chats")[0].performClick()
+            composeRule.mainClock.advanceTimeBy(1200)
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithText("@demo_user")[0].performClick()
+            composeRule.mainClock.advanceTimeBy(1200)
+            composeRule.waitForIdle()
+
+            val twoDaysLabel = chatDaySeparatorLabel(
+                0L, twoDaysAgo, System.currentTimeMillis(),
+            )!!
+            composeRule.onNode(hasScrollAction())
+                .performScrollToNode(hasText(twoDaysLabel))
+            composeRule.waitForIdle()
+            org.junit.Assert.assertTrue(
+                "two-days-ago heading must show",
+                composeRule.onAllNodesWithText(twoDaysLabel)
+                    .fetchSemanticsNodes().isNotEmpty(),
+            )
+            org.junit.Assert.assertTrue(
+                "9:15 AM clock must show",
+                composeRule.onAllNodesWithText("9:15 AM")
+                    .fetchSemanticsNodes().isNotEmpty(),
+            )
+            composeRule.onNode(hasScrollAction())
+                .performScrollToNode(hasText("R97 last timed line"))
+            composeRule.waitForIdle()
+            for (label in listOf("Yesterday ·", "Today ·")) {
+                org.junit.Assert.assertTrue(
+                    "$label heading must show",
+                    composeRule.onAllNodesWithText(label, substring = true)
+                        .fetchSemanticsNodes().isNotEmpty(),
+                )
+            }
+            for (clock in listOf("8:05 AM", "8:07 AM", "9:30 AM", "9:32 AM")) {
+                org.junit.Assert.assertTrue(
+                    "$clock must show",
+                    composeRule.onAllNodesWithText(clock)
+                        .fetchSemanticsNodes().isNotEmpty(),
+                )
+            }
+            val last = composeRule.onAllNodesWithText("R97 last timed line")
+                .fetchSemanticsNodes()
+            val root = composeRule.onRoot().fetchSemanticsNode().boundsInRoot
+            org.junit.Assert.assertTrue("last timed entry must compose", last.isNotEmpty())
+            org.junit.Assert.assertTrue(
+                "last timed entry must sit fully above the screen bottom",
+                last.first().boundsInRoot.bottom <= root.bottom,
+            )
+            for (label in listOf("Message", "Call", "Setting")) {
+                org.junit.Assert.assertTrue(
+                    "NavPill label '$label' must not overlay the transcript",
+                    composeRule.onAllNodesWithText(label).fetchSemanticsNodes().isEmpty(),
+                )
+            }
+            shot("154-shared-ai-transcript-day-time.png")
+        } finally {
+            AiShare.stop()
+            OwnerState.previewOverride = null
+            AppState.homeSubpageOpen = false
+        }
+    }
+
+    @Test fun chatDaySeparatorLabelContractR97() {
+        val now = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 12)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        fun at(daysAgo: Int, hour: Int, minute: Int): Long =
+            Calendar.getInstance().apply {
+                timeInMillis = now
+                add(Calendar.DAY_OF_YEAR, -daysAgo)
+                set(Calendar.HOUR_OF_DAY, hour)
+                set(Calendar.MINUTE, minute)
+            }.timeInMillis
+        // Legacy order indices / missing clocks never become dates.
+        org.junit.Assert.assertNull(chatDaySeparatorLabel(0L, 0L, now))
+        org.junit.Assert.assertNull(chatDaySeparatorLabel(0L, 499L, now))
+        org.junit.Assert.assertNull(chatClockLabel(499L))
+        // First real timestamp and day changes earn headings; the
+        // same calendar day does not repeat one.
+        org.junit.Assert.assertTrue(
+            chatDaySeparatorLabel(499L, at(0, 9, 30), now)!!.startsWith("Today · "),
+        )
+        org.junit.Assert.assertTrue(
+            chatDaySeparatorLabel(at(1, 23, 50), at(0, 0, 10), now)!!
+                .startsWith("Today · "),
+        )
+        org.junit.Assert.assertNull(
+            chatDaySeparatorLabel(at(0, 9, 30), at(0, 17, 29), now),
+        )
+        org.junit.Assert.assertEquals("5:29 PM", chatClockLabel(at(0, 17, 29)))
+        val older = at(2, 9, 15)
+        org.junit.Assert.assertEquals(
+            "${SimpleDateFormat("EEEE", Locale.getDefault()).format(Date(older))} · " +
+                SimpleDateFormat("d MMM yyyy", Locale.getDefault()).format(Date(older)),
+            chatDaySeparatorLabel(0L, older, now),
+        )
     }
 
     @Test fun shot151_companionComposerVisibleNoNavPill() {

@@ -142,7 +142,10 @@ object TikaBotStore {
      *  ROUND 73: [starred] / [pinned] are the normal chat's star +
      *  pin, local only (additive "s" / "p", written only when true —
      *  Round-68 histories simply lack them and load unstarred /
-     *  unpinned, exactly as before). */
+     *  unpinned, exactly as before). ROUND 97: [tsMs] is the real
+     *  local wall-clock when the message landed (additive "ts");
+     *  histories written before this round load with 0 and show no
+     *  invented date or time. */
     data class BotMsg(
         val mine: Boolean,
         val text: String,
@@ -153,6 +156,7 @@ object TikaBotStore {
         val reaction: String? = null,
         val starred: Boolean = false,
         val pinned: Boolean = false,
+        val tsMs: Long = 0L,
     )
 
     private val _messages = MutableStateFlow<List<BotMsg>>(emptyList())
@@ -325,6 +329,7 @@ object TikaBotStore {
                         reaction = o.optString("r").ifBlank { null },
                         starred = o.optBoolean("s"),
                         pinned = o.optBoolean("p"),
+                        tsMs = o.optLong("ts"),
                     )
                 }
             }
@@ -342,7 +347,11 @@ object TikaBotStore {
      *  IS the first message. */
     private fun seedOnboarding() {
         _messages.value = listOf(
-            BotMsg(false, "Hi! I'm Tika, your AI companion. Before we start, are you a boy or a girl?"),
+            BotMsg(
+                false,
+                "Hi! I'm Tika, your AI companion. Before we start, are you a boy or a girl?",
+                tsMs = System.currentTimeMillis(),
+            ),
         )
         persist()
     }
@@ -377,6 +386,7 @@ object TikaBotStore {
             if (m.reaction != null) o.put("r", m.reaction)
             if (m.starred) o.put("s", true)
             if (m.pinned) o.put("p", true)
+            if (m.tsMs > 0L) o.put("ts", m.tsMs)
             arr.put(o)
         }
         p.edit()
@@ -402,7 +412,13 @@ object TikaBotStore {
 
     private fun append(msg: BotMsg) {
         if (!accountCurrent()) return // ROUND 95: see above
-        _messages.update { it + msg } // ROUND 95: atomic (was read-modify-write)
+        // ROUND 97: stamp the real landing time once, at append.
+        val stamped = if (!msg.sys && msg.tsMs <= 0L) {
+            msg.copy(tsMs = System.currentTimeMillis())
+        } else {
+            msg
+        }
+        _messages.update { it + stamped } // ROUND 95: atomic (was read-modify-write)
         persist()
     }
 
@@ -616,10 +632,11 @@ object TikaBotStore {
     }
 
     /** ROUND 56 — one transcript entry of a consent snapshot, in
-     *  send order. [tsMs] is the entry's order stamp (its index —
-     *  the local store keeps no per-message clock, and a fabricated
-     *  wall-clock would be a lie; ordering is what the snapshot
-     *  promises). */
+     *  send order. ROUND 97: [tsMs] is the message's real local
+     *  wall-clock when it landed; legacy local messages carry 0
+     *  rather than a fabricated time. (Snapshots approved before
+     *  this round used the entry index in this field; the reader
+     *  recognises and ignores those tiny non-epoch values.) */
     data class ShareEntry(val who: String, val text: String, val tsMs: Long)
 
     /**
@@ -631,7 +648,7 @@ object TikaBotStore {
      * System lines are excluded (they never persist anyway).
      */
     fun snapshotForSharing(): List<ShareEntry> =
-        _messages.value.filter { !it.sys }.mapIndexed { i, m ->
+        _messages.value.filter { !it.sys }.map { m ->
             ShareEntry(
                 who = if (m.mine) "user" else "tika",
                 text = when {
@@ -640,7 +657,7 @@ object TikaBotStore {
                     m.img != null -> "[Photo]"
                     else -> m.text
                 },
-                tsMs = i.toLong(),
+                tsMs = m.tsMs,
             )
         }
 
@@ -1690,6 +1707,19 @@ fun TikaBotScreen() {
                     )
                 }
             }
+            // ROUND 97: explicit day headings above the first
+            // timestamped message and at each calendar-day change.
+            // Legacy messages have tsMs=0 and earn no heading.
+            val dayLabels = remember(messages) {
+                val nowMs = System.currentTimeMillis()
+                var prevTsMs = 0L
+                messages.map { m ->
+                    val label = if (m.sys) null
+                        else chatDaySeparatorLabel(prevTsMs, m.tsMs, nowMs)
+                    if (!m.sys && messageClockMs(m.tsMs) > 0L) prevTsMs = m.tsMs
+                    label
+                }
+            }
             LazyColumn(
                 Modifier.fillMaxSize(),
                 state = listState,
@@ -1697,23 +1727,26 @@ fun TikaBotScreen() {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(messages.size) { i ->
-                    BotBubble(
-                        m = messages[i],
-                        theme = chatTheme,
-                        animateIn = i == freshIndex,
-                        onSwipeReply = {
-                            menuIdx = null
-                            replyTarget = messages[i]
-                        },
-                        onMenu = { menuIdx = i },
-                        onReact = { emoji ->
-                            TikaBotStore.toggleReaction(i, emoji)
-                        },
-                        onGameTap = {
-                            val g = messages[i].game
-                            if (g != null) openGame = messages[i]
-                        },
-                    )
+                    Column {
+                        dayLabels.getOrNull(i)?.let { RdTimeSeparator(it) }
+                        BotBubble(
+                            m = messages[i],
+                            theme = chatTheme,
+                            animateIn = i == freshIndex,
+                            onSwipeReply = {
+                                menuIdx = null
+                                replyTarget = messages[i]
+                            },
+                            onMenu = { menuIdx = i },
+                            onReact = { emoji ->
+                                TikaBotStore.toggleReaction(i, emoji)
+                            },
+                            onGameTap = {
+                                val g = messages[i].game
+                                if (g != null) openGame = messages[i]
+                            },
+                        )
+                    }
                 }
                 // ROUND 73 (Workstream A + typing parity): the tail
                 // slot. While a reply STREAMS, the live partial
@@ -2044,8 +2077,16 @@ private fun BotBubble(
                         if (m.text.isNotEmpty()) {
                             Text(
                                 m.text, color = Color.White, fontSize = 13.sp,
-                                modifier = Modifier.align(Alignment.BottomStart).padding(12.dp),
+                                modifier = Modifier.align(Alignment.BottomStart)
+                                    .padding(start = 12.dp, end = 64.dp, top = 12.dp, bottom = 12.dp),
                                 fontFamily = emojiFont,
+                            )
+                        }
+                        chatClockLabel(m.tsMs)?.let { clock ->
+                            Text(
+                                clock, color = Color.White.copy(0.85f), fontSize = 10.5.sp,
+                                fontFamily = PoppinsFamily,
+                                modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp),
                             )
                         }
                     }
@@ -2087,6 +2128,16 @@ private fun BotBubble(
                             )
                         }
                         Text(m.text, color = bubbleText, fontSize = 15.sp, fontFamily = emojiFont)
+                        chatClockLabel(m.tsMs)?.let { clock ->
+                            Text(
+                                clock,
+                                color = bubbleText.copy(0.65f),
+                                fontSize = 10.5.sp,
+                                fontFamily = PoppinsFamily,
+                                modifier = Modifier.align(Alignment.End)
+                                    .padding(top = 3.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -2097,6 +2148,15 @@ private fun BotBubble(
                     "★", color = Color(0xFFFFC857), fontSize = 11.sp,
                     modifier = Modifier.align(Alignment.CenterVertically)
                         .padding(horizontal = 6.dp),
+                )
+            }
+        }
+        if (m.game != null) {
+            chatClockLabel(m.tsMs)?.let { clock ->
+                Text(
+                    clock, color = BotSub, fontSize = 10.5.sp,
+                    fontFamily = PoppinsFamily,
+                    modifier = Modifier.padding(top = 3.dp),
                 )
             }
         }
