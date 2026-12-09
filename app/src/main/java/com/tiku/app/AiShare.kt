@@ -836,6 +836,15 @@ fun AiChatsPage(onBack: () -> Unit) {
 private fun AiSharedTranscriptPage(copy: AiShare.SharedCopy, onBack: () -> Unit) {
     val live by AiShare.shared.collectAsState()
     val current = live[copy.uid]
+    val dayLabels = remember(current?.entries) {
+        val nowMs = System.currentTimeMillis()
+        var prevTsMs = 0L
+        current?.entries.orEmpty().map { e ->
+            val label = chatDaySeparatorLabel(prevTsMs, e.tsMs, nowMs)
+            if (messageClockMs(e.tsMs) > 0L) prevTsMs = e.tsMs
+            label
+        }
+    }
     SubPage("AI chats", onBack, bottom = 40.dp) {
         item {
             Column(
@@ -875,15 +884,6 @@ private fun AiSharedTranscriptPage(copy: AiShare.SharedCopy, onBack: () -> Unit)
                 )
             }
         } else {
-            val dayLabels = remember(current.entries) {
-                val nowMs = System.currentTimeMillis()
-                var prevTsMs = 0L
-                current.entries.map { e ->
-                    val label = chatDaySeparatorLabel(prevTsMs, e.tsMs, nowMs)
-                    if (messageClockMs(e.tsMs) > 0L) prevTsMs = e.tsMs
-                    label
-                }
-            }
             itemsIndexed(current.entries) { idx, e ->
                 Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
                     dayLabels.getOrNull(idx)?.let { RdTimeSeparator(it) }
