@@ -3836,6 +3836,61 @@ class ScreenshotsTest {
         shot("88-settings-update-top.png")
     }
 
+    @Test fun shot148_settingsOwnerAiChatsTop() {
+        // ROUND 95 (owner order): "AI chats" at the very top of
+        // Settings for the owner — first row under the title, above
+        // App update, unmissable without scrolling.
+        OwnerState.previewOverride = true
+        AppState.homeTab = HomeTab.ME
+        AppState.goTik(3)
+        frame { HomeScreen() }
+        composeRule.waitForIdle()
+        val ai = composeRule.onAllNodesWithText("AI chats").fetchSemanticsNodes()
+        org.junit.Assert.assertTrue(
+            "owner Settings must carry the AI chats row without scrolling",
+            ai.isNotEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "AI chats must be the first row, in the title zone",
+            ai.first().boundsInRoot.top < 420f,
+        )
+        val upd = composeRule.onAllNodesWithText("App update").fetchSemanticsNodes()
+        org.junit.Assert.assertTrue(
+            "AI chats must sit above App update",
+            upd.isEmpty() || ai.first().boundsInRoot.top < upd.first().boundsInRoot.top,
+        )
+        shot("148-settings-owner-ai-chats-top.png")
+        OwnerState.previewOverride = null
+    }
+
+    @Test fun shot149_companionSheetBackStaysInChat() {
+        // ROUND 95 (owner bug): Back from the companion's details /
+        // customisation sheet exited the whole AI chat. One Back must
+        // close the sheet and stay in the chat.
+        AppState.go(Screen.TikaBot)
+        frame { TikaBotScreen() }
+        composeRule.waitForIdle()
+        AppState.sheet {
+            androidx.compose.material3.Text("Chat theme")
+        }
+        composeRule.waitForIdle()
+        org.junit.Assert.assertTrue(
+            "customisation sheet must be open",
+            AppState.sheetContent != null,
+        )
+        composeRule.activity.onBackPressedDispatcher.onBackPressed()
+        composeRule.waitForIdle()
+        org.junit.Assert.assertTrue(
+            "one Back must close the sheet",
+            AppState.sheetContent == null,
+        )
+        org.junit.Assert.assertTrue(
+            "one Back must NOT leave the AI chat",
+            AppState.screen == Screen.TikaBot,
+        )
+        shot("149-companion-sheet-back-stays.png")
+    }
+
     @Test fun shot89_homeUpdateBanner() {
         // No update staged: no banner text anywhere on Messages.
         UpdateState.available = null
@@ -5712,548 +5767,6 @@ class ScreenshotsTest {
         vf.delete()
     }
 
-    // ================= ROUND 87: Watch Together =================
-    // WS-1/WS-2: the invite card, the watch pane (player chrome +
-    // chat below), the guest-joined state, and the in-app browser.
-    // The pane's WebView is a Robolectric shadow here — the Compose
-    // chrome + placeholder carry the shots; real playback is a
-    // device-only remainder (see the round-87 report).
-
-    /** Stage a 1:1 thread holding one watch invite + its session.
-     *  [me] = I am the host; otherwise the partner is. The session
-     *  is staged through WatchPartyStore.setPreview (the store's
-     *  watch() never overwrites a staged session — see the store). */
-    private fun r87StageInvite(
-        me: Boolean = false,
-        kind: String = "youtube",
-        sessionState: String = "waiting",
-        joined: Map<String, Boolean> = mapOf("host1" to true),
-    ): String {
-        val p = PreviewStore.people.first()
-        val id = PreviewRepo.startThreadWith(p)
-        val url = if (kind == "youtube") "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-        else "https://example.com/a-nice-article"
-        AppState.updateThread(id) { th ->
-            th.messages.clear()
-            th.messages.add(
-                TikuMessage(
-                    id = "r87wp1", senderUid = if (me) "me" else p.uid,
-                    kind = MsgKind.TEXT, text = "Watch together 🎬\n$url",
-                    time = "9:41 AM", me = me, tsMs = todayAtR78(9, 41),
-                    watchparty = true, wpUrl = url,
-                    wpVideoId = if (kind == "youtube") "dQw4w9WgXcQ" else "",
-                    wpKind = kind,
-                ),
-            )
-        }
-        WatchPartyStore.setPreview(
-            id, WatchSession(
-                id = "r87wp1", url = url,
-                videoId = if (kind == "youtube") "dQw4w9WgXcQ" else "",
-                kind = kind, hostUid = if (me) "me" else p.uid,
-                state = sessionState, joined = joined, inviteMsgId = "r87wp1",
-            ),
-        )
-        return id
-    }
-
-    /** WS-1: a guest invite renders as the cream card — "Watch
-     *  together" + the video title + the tap-to-join line — never
-     *  the raw link. */
-    @Test fun shot127_watchInviteCard() {
-        val id = r87StageInvite(me = false)
-        try {
-            AppState.go(Screen.Chat(id))
-            frame { ChatScreen(id) }
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("Watch together").assertIsDisplayed()
-            composeRule.onNodeWithText("YouTube video").assertIsDisplayed()
-            org.junit.Assert.assertTrue(
-                "a guest invite must carry the tap-to-join line",
-                composeRule.onAllNodesWithText("invited you to watch", substring = true)
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            shot("127-watch-invite-card.png")
-        } finally {
-            WatchPartyStore.setPreview(id, null)
-        }
-    }
-
-    /** WS-2: tapping the invite opens the pane — player chrome on
-     *  top, the SAME thread + composer below it (never a second
-     *  chat, never an outside browser). The card tap uses
-     *  detectTapGestures, so the double-tap window is flushed first
-     *  (the shot119 pattern). */
-    @Test fun shot128_watchScreenPlayerChat() {
-        val id = r87StageInvite(
-            me = false, sessionState = "playing",
-            joined = mapOf("host1" to true, "me" to true),
-        )
-        try {
-            AppState.go(Screen.Chat(id))
-            frame { ChatScreen(id) }
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("YouTube video")
-                .performTouchInput { click(center) }
-            composeRule.mainClock.advanceTimeBy(700)
-            composeRule.waitForIdle()
-            org.junit.Assert.assertTrue(
-                "tapping the invite must open the watch pane",
-                composeRule.onAllNodesWithText("Playing together")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "both partners joined must show in the pane",
-                composeRule.onAllNodesWithText("Both joined")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "the chat thread stays below the player",
-                composeRule.onAllNodesWithTag("message_list")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "the composer stays usable while watching",
-                composeRule.onAllNodesWithTag("composer_camera")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            shot("128-watch-screen-player-chat.png")
-        } finally {
-            WatchPartyStore.setPreview(id, null)
-        }
-    }
-
-    /** WS-1: the host's pane with the guest joined — "Both joined"
-     *  plus the host-only End control. */
-    @Test fun shot129_watchGuestJoined() {
-        val p = PreviewStore.people.first()
-        val id = r87StageInvite(
-            me = true, sessionState = "playing",
-            joined = mapOf("me" to true, p.uid to true),
-        )
-        try {
-            AppState.go(Screen.Chat(id))
-            frame { ChatScreen(id) }
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("YouTube video")
-                .performTouchInput { click(center) }
-            composeRule.mainClock.advanceTimeBy(700)
-            composeRule.waitForIdle()
-            org.junit.Assert.assertTrue(
-                "the host pane must show the guest joined",
-                composeRule.onAllNodesWithText("Both joined")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "the host pane must offer End",
-                composeRule.onAllNodesWithText("End")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            shot("129-watch-guest-joined.png")
-        } finally {
-            WatchPartyStore.setPreview(id, null)
-        }
-    }
-
-    /** WS-2: a non-YouTube link opens the in-app browser in the
-     *  same pane — the page's domain in the URL bar, the in-app
-     *  browser state line, no external intent offered. */
-    @Test fun shot130_watchInAppBrowser() {
-        val id = r87StageInvite(me = false, kind = "web")
-        try {
-            AppState.go(Screen.Chat(id))
-            frame { ChatScreen(id) }
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("example.com")
-                .performTouchInput { click(center) }
-            composeRule.mainClock.advanceTimeBy(700)
-            composeRule.waitForIdle()
-            org.junit.Assert.assertTrue(
-                "the web pane must name the in-app browser",
-                composeRule.onAllNodesWithText("In-app browser", substring = true)
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "the web pane must show the page URL",
-                composeRule.onAllNodesWithText(
-                    "https://example.com/a-nice-article",
-                ).fetchSemanticsNodes().isNotEmpty(),
-            )
-            shot("130-watch-inapp-browser.png")
-        } finally {
-            WatchPartyStore.setPreview(id, null)
-        }
-    }
-
-    /** WS-2: the player asset itself — the local HTML the WebView
-     *  loads must define the IFrame API hook, the video-id slot,
-     *  and the native bridge. */
-    @Test fun watchYoutubeAssetLoadsR87() {
-        val html = ctx.assets.open("watch/youtube_player.html")
-            .bufferedReader().readText()
-        org.junit.Assert.assertTrue(html.contains("onYouTubeIframeAPIReady"))
-        org.junit.Assert.assertTrue(html.contains("__VIDEO_ID__"))
-        org.junit.Assert.assertTrue(html.contains("TikuWatchNative"))
-        org.junit.Assert.assertTrue(html.contains("iframe_api"))
-    }
-
-    /** WS-1: the preview send stages the invite card AND the
-     *  waiting session (host joined) and reports the landed id. */
-    @Test fun watchInviteSendR87_previewRepoStagesCardAndSession() {
-        val p = PreviewStore.people.first()
-        val id = PreviewRepo.startThreadWith(p)
-        try {
-            var landed: String? = null
-            AppState.repo.sendWatchParty(id, "https://youtu.be/dQw4w9WgXcQ", null) {
-                landed = it
-            }
-            val m = AppState.thread(id)?.messages?.firstOrNull { it.id == landed }
-            org.junit.Assert.assertNotNull("the invite must land in the thread", m)
-            org.junit.Assert.assertTrue(m!!.watchparty)
-            org.junit.Assert.assertEquals("youtube", m.wpKind)
-            org.junit.Assert.assertEquals("dQw4w9WgXcQ", m.wpVideoId)
-            org.junit.Assert.assertEquals(
-                "https://youtu.be/dQw4w9WgXcQ", m.wpUrl,
-            )
-            val s = WatchPartyStore.current(id)
-            org.junit.Assert.assertNotNull("the session must be staged", s)
-            org.junit.Assert.assertEquals("waiting", s!!.state)
-            org.junit.Assert.assertEquals("me", s.hostUid)
-            org.junit.Assert.assertTrue(s.joined["me"] == true)
-        } finally {
-            WatchPartyStore.setPreview(id, null)
-        }
-    }
-
-    // ================= ROUND 89: Watch Together FIX =================
-    // Every staging below FAILS on the R87 code and PASSES on the
-    // R89 code. The pane's WebView is a Robolectric shadow here, so
-    // the player NEVER reports ready — which is exactly the stall
-    // the owner hit on his phone. On R87 that stall sat black and
-    // silent; on R89 it is visible, it times out, and it retries.
-
-    /** WS-3: while the player hasn't loaded, the pane shows a
-     *  VISIBLE loading state — never a black void. (R87 showed the
-     *  "Video plays here" placeholder hidden behind the opaque
-     *  WebView — i.e. nothing at all.) */
-    @Test fun shot133_watchLoadingState() {
-        val id = r87StageInvite(
-            me = false, sessionState = "playing",
-            joined = mapOf("host1" to true, "me" to true),
-        )
-        try {
-            AppState.go(Screen.Chat(id))
-            frame { ChatScreen(id) }
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("YouTube video")
-                .performTouchInput { click(center) }
-            composeRule.mainClock.advanceTimeBy(700)
-            composeRule.waitForIdle()
-            org.junit.Assert.assertTrue(
-                "the loading state must be visible while the player loads",
-                composeRule.onAllNodesWithText("Loading video…")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            shot("133-watch-loading.png")
-        } finally {
-            WatchPartyStore.setPreview(id, null)
-        }
-    }
-
-    /** WS-3: a player that never loads times out into a visible
-     *  error with a Retry — never black forever. Advancing the test
-     *  clock 16 s fires the pane's 15 s load deadline. */
-    @Test fun shot134_watchLoadTimeoutErrorRetry() {
-        val id = r87StageInvite(
-            me = false, sessionState = "playing",
-            joined = mapOf("host1" to true, "me" to true),
-        )
-        try {
-            AppState.go(Screen.Chat(id))
-            frame { ChatScreen(id) }
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("YouTube video")
-                .performTouchInput { click(center) }
-            composeRule.mainClock.advanceTimeBy(700)
-            composeRule.waitForIdle()
-            composeRule.mainClock.advanceTimeBy(16000)
-            composeRule.waitForIdle()
-            org.junit.Assert.assertTrue(
-                "the timed-out load must name the failure",
-                composeRule.onAllNodesWithText("Couldn't load the video.")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "the timed-out load must offer a retry",
-                composeRule.onAllNodesWithText("Try again")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            shot("134-watch-load-error-retry.png")
-        } finally {
-            WatchPartyStore.setPreview(id, null)
-        }
-    }
-
-    /** WS-3: the guest pane names the role on screen — the host
-     *  controls playback. (R87 named the role nowhere, and the
-     *  guest's play button sat dimmed like a broken button.) */
-    @Test fun shot135_watchGuestRole() {
-        val id = r87StageInvite(
-            me = false, sessionState = "playing",
-            joined = mapOf("host1" to true, "me" to true),
-        )
-        try {
-            AppState.go(Screen.Chat(id))
-            frame { ChatScreen(id) }
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("YouTube video")
-                .performTouchInput { click(center) }
-            composeRule.mainClock.advanceTimeBy(700)
-            composeRule.waitForIdle()
-            org.junit.Assert.assertTrue(
-                "the guest pane must name who controls playback",
-                composeRule.onAllNodesWithText("Host controls playback")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            shot("135-watch-guest-role.png")
-        } finally {
-            WatchPartyStore.setPreview(id, null)
-        }
-    }
-
-    /** WS-3: the host pane names the host's role on screen. */
-    @Test fun shot136_watchHostRole() {
-        val id = r87StageInvite(
-            me = true, sessionState = "waiting",
-            joined = mapOf("me" to true),
-        )
-        try {
-            AppState.go(Screen.Chat(id))
-            frame { ChatScreen(id) }
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("YouTube video")
-                .performTouchInput { click(center) }
-            composeRule.mainClock.advanceTimeBy(700)
-            composeRule.waitForIdle()
-            org.junit.Assert.assertTrue(
-                "the host pane must name the host's role",
-                composeRule.onAllNodesWithText("You're the host")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            shot("136-watch-host-role.png")
-        } finally {
-            WatchPartyStore.setPreview(id, null)
-        }
-    }
-
-    /** WS-3: a YouTube link sent as a plain message offers Watch
-     *  Together — tap the link, tap "Watch together", and the invite
-     *  + pane open exactly like the attach-sheet flow. (R87 sent
-     *  the tap to the external browser and never offered anything.) */
-    @Test fun shot137_watchLinkOffer() {
-        val p = PreviewStore.people.first()
-        val id = PreviewRepo.startThreadWith(p)
-        val url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-        AppState.updateThread(id) { th ->
-            th.messages.clear()
-            th.messages.add(
-                TikuMessage(
-                    id = "r89link1", senderUid = p.uid,
-                    kind = MsgKind.TEXT, text = url,
-                    time = "9:41 AM", me = false, tsMs = todayAtR78(9, 41),
-                ),
-            )
-        }
-        try {
-            AppState.go(Screen.Chat(id))
-            frame { ChatScreen(id) }
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText(url)
-                .performTouchInput { click(center) }
-            composeRule.mainClock.advanceTimeBy(700)
-            composeRule.waitForIdle()
-            org.junit.Assert.assertTrue(
-                "tapping a YouTube link must offer Watch Together",
-                composeRule.onAllNodesWithText("Watch together?")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            shot("137-watch-link-offer.png")
-            composeRule.onNodeWithText("Watch together")
-                .performTouchInput { click(center) }
-            composeRule.mainClock.advanceTimeBy(700)
-            composeRule.waitForIdle()
-            org.junit.Assert.assertTrue(
-                "accepting the offer must open the watch pane as host",
-                composeRule.onAllNodesWithText("Press play to start")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "the invite card must land in the thread",
-                composeRule.onAllNodesWithText("YouTube video")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-        } finally {
-            WatchPartyStore.setPreview(id, null)
-        }
-    }
-
-    // ================= ROUND 90: Watch Together FIX #2 =================
-    // Bug 1 (player never loads) is proven in a REAL Chromium — the
-    // Robolectric WebView is inert and cannot prove anything about
-    // playback (see the round-90 report). What the harness proves
-    // here: the refused-embed error offers the in-app browser (not
-    // a useless retry), the fallback opens inside the pane with the
-    // not-synced line, and Back from the pane returns a perfectly
-    // clean chat (bug 2 — no pane, no leftover banner).
-
-    /** Bug 2: open the pane, press Back — the pane is gone AND the
-     *  rejoin banner is NOT left floating on the chat, even though
-     *  the (staged) session is still active. On R89 code the banner
-     *  appears the moment the pane closes and can never be removed
-     *  (the owner's "watermark"). The invite card remains — the
-     *  chat is exactly as it was before the pane opened. */
-    @Test fun shot138_watchBackLeavesCleanChat() {
-        val id = r87StageInvite(
-            me = true, sessionState = "playing",
-            joined = mapOf("me" to true, "host1" to true),
-        )
-        var backOwner: androidx.activity.OnBackPressedDispatcherOwner? = null
-        try {
-            AppState.go(Screen.Chat(id))
-            frame {
-                backOwner = androidx.activity.compose
-                    .LocalOnBackPressedDispatcherOwner.current
-                ChatScreen(id)
-            }
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("YouTube video")
-                .performTouchInput { click(center) }
-            composeRule.mainClock.advanceTimeBy(700)
-            composeRule.waitForIdle()
-            org.junit.Assert.assertTrue(
-                "the pane must be open before Back",
-                composeRule.onAllNodesWithText("Playing together")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            composeRule.runOnUiThread {
-                backOwner!!.onBackPressedDispatcher.onBackPressed()
-            }
-            composeRule.waitForIdle()
-            org.junit.Assert.assertTrue(
-                "Back must close the watch pane",
-                composeRule.onAllNodesWithText("Playing together")
-                    .fetchSemanticsNodes().isEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "Back must NOT leave the rejoin banner on the chat",
-                composeRule.onAllNodesWithText("Watching together", substring = true)
-                    .fetchSemanticsNodes().isEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "Back must NOT leave a Rejoin strip on the chat",
-                composeRule.onAllNodesWithText("Rejoin")
-                    .fetchSemanticsNodes().isEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "the invite card stays — the chat is exactly as it was",
-                composeRule.onAllNodesWithText("Watch together")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "the message list is back in place",
-                composeRule.onAllNodesWithTag("message_list")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            shot("138-watch-back-clean-chat.png")
-        } finally {
-            WatchPartyStore.setPreview(id, null)
-        }
-    }
-
-    /** Bug 1 (part 2): an embed-restricted video (YT 150, staged
-     *  through WatchPaneStaging — the harness WebView never raises
-     *  a real YT error) shows the honest reason and offers the
-     *  in-app browser. "Try again" must NOT appear: retrying a
-     *  restricted embed fails identically forever (the owner's
-     *  "Try again wahi problem" loop). */
-    @Test fun shot139_watchRestrictedErrorBrowserOffer() {
-        WatchPaneStaging.errorCode = 150
-        val id = r87StageInvite(
-            me = false, sessionState = "playing",
-            joined = mapOf("host1" to true, "me" to true),
-        )
-        try {
-            AppState.go(Screen.Chat(id))
-            frame { ChatScreen(id) }
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("YouTube video")
-                .performTouchInput { click(center) }
-            composeRule.mainClock.advanceTimeBy(700)
-            composeRule.waitForIdle()
-            org.junit.Assert.assertTrue(
-                "the restricted error must name the real reason",
-                composeRule.onAllNodesWithText(
-                    "doesn't allow embedding", substring = true,
-                ).fetchSemanticsNodes().isNotEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "the restricted error must offer the in-app browser",
-                composeRule.onAllNodesWithText("Watch in in-app browser")
-                    .fetchSemanticsNodes().isNotEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "a restricted embed must NOT offer a useless retry",
-                composeRule.onAllNodesWithText("Try again")
-                    .fetchSemanticsNodes().isEmpty(),
-            )
-            shot("139-watch-restricted-browser-offer.png")
-        } finally {
-            WatchPaneStaging.errorCode = null
-            WatchPartyStore.setPreview(id, null)
-        }
-    }
-
-    /** Bug 1 (part 2): accepting the offer switches THIS pane to
-     *  the in-app browser — the header says plainly that playback
-     *  isn't synced, and the browser chrome (back + page) replaces
-     *  the player controls. Nothing leaves Tik. */
-    @Test fun shot140_watchBrowserFallback() {
-        WatchPaneStaging.errorCode = 150
-        val id = r87StageInvite(
-            me = false, sessionState = "playing",
-            joined = mapOf("host1" to true, "me" to true),
-        )
-        try {
-            AppState.go(Screen.Chat(id))
-            frame { ChatScreen(id) }
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("YouTube video")
-                .performTouchInput { click(center) }
-            composeRule.mainClock.advanceTimeBy(700)
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("Watch in in-app browser")
-                .performTouchInput { click(center) }
-            composeRule.mainClock.advanceTimeBy(700)
-            composeRule.waitForIdle()
-            org.junit.Assert.assertTrue(
-                "the fallback must say playback isn't synced",
-                composeRule.onAllNodesWithText(
-                    "playback isn't synced", substring = true,
-                ).fetchSemanticsNodes().isNotEmpty(),
-            )
-            org.junit.Assert.assertTrue(
-                "the error state must be gone once the fallback opens",
-                composeRule.onAllNodesWithText(
-                    "doesn't allow embedding", substring = true,
-                ).fetchSemanticsNodes().isEmpty(),
-            )
-            shot("140-watch-browser-fallback.png")
-        } finally {
-            WatchPaneStaging.errorCode = null
-            WatchPartyStore.setPreview(id, null)
-        }
-    }
-
     // ---------- ROUND 91: owner-only pushes + password-only access ----------
 
     /** The push-recipient gate's contract, CI-executed here (the
@@ -6439,6 +5952,83 @@ class ScreenshotsTest {
         } finally {
             OwnerState.previewOverride = null
         }
+    }
+
+
+    // ---------- Watch Together REMOVED (owner order 2026-12-09) ----------
+
+    /** An OLD Watch Together invite (round 87–90 doc: kind="text",
+     *  `wp=true`, ct/iv = "Watch together 🎬\n<url>") renders
+     *  harmlessly now that the feature is gone: decryptDoc strips
+     *  the fallback prefix line, so the message reaches the UI as
+     *  the bare link — staged here in exactly that post-decode
+     *  shape — and shows as an ordinary link bubble. No invite
+     *  card, no banner, no pane, and the attach sheet carries no
+     *  watch entry point either. */
+    @Test fun shot147_watchRemovedOldInviteRendersPlain() {
+        val p = PreviewStore.people.first()
+        val id = PreviewRepo.startThreadWith(p)
+        val url = "https://youtu.be/dQw4w9WgXcQ"
+        AppState.updateThread(id) { th ->
+            th.messages.clear()
+            th.messages.addAll(
+                listOf(
+                    TikuMessage(
+                        id = "r96ctx", senderUid = p.uid, kind = MsgKind.TEXT,
+                        text = "ye wala gaana sunna", time = "9:40 AM",
+                        me = false, tsMs = todayAtR78(9, 40),
+                    ),
+                    // The old invite, as decryptDoc now delivers it:
+                    // prefix stripped, bare link, plain text kind.
+                    TikuMessage(
+                        id = "r96oldinvite", senderUid = p.uid, kind = MsgKind.TEXT,
+                        text = url, time = "9:41 AM",
+                        me = false, tsMs = todayAtR78(9, 41),
+                    ),
+                ),
+            )
+        }
+        frame { ChatScreen(id) }
+        composeRule.waitForIdle()
+        org.junit.Assert.assertTrue(
+            "the old invite renders as a plain link bubble (the bare URL)",
+            composeRule.onAllNodesWithText(url, substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "no Watch together text/button may exist anywhere in the chat",
+            composeRule.onAllNodesWithText("Watch together", substring = true)
+                .fetchSemanticsNodes().isEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "no rejoin banner may float over the chat",
+            composeRule.onAllNodesWithText("Watching together", substring = true)
+                .fetchSemanticsNodes().isEmpty() &&
+                composeRule.onAllNodesWithText("Rejoin")
+                    .fetchSemanticsNodes().isEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "no invite card copy may survive",
+            composeRule.onAllNodesWithText("invited you to watch", substring = true)
+                .fetchSemanticsNodes().isEmpty() &&
+                composeRule.onAllNodesWithText("tap to join", substring = true)
+                    .fetchSemanticsNodes().isEmpty(),
+        )
+        shot("147-watch-removed-old-invite.png")
+        // The attach sheet is the old entry point — it must offer
+        // the ordinary rows and nothing watch-shaped.
+        composeRule.onAllNodesWithText("+")[0].performTouchInput { click() }
+        composeRule.waitForIdle()
+        org.junit.Assert.assertTrue(
+            "attach sheet still opens with its ordinary rows",
+            composeRule.onAllNodesWithText("Photo", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "attach sheet carries no Watch together entry",
+            composeRule.onAllNodesWithText("Watch together", substring = true)
+                .fetchSemanticsNodes().isEmpty(),
+        )
     }
 
 }

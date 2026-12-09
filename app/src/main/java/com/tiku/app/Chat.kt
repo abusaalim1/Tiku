@@ -527,10 +527,6 @@ private fun RdTimedText(
     fontFamily: FontFamily?,
     timeColor: Color,
     showTicks: Boolean,
-    // ROUND 89: when set, tapping a YouTube link calls this instead
-    // of opening the browser — the caller shows the "Watch together?"
-    // offer for the URL. Any other link still opens in the browser.
-    onYouTubeLink: ((String) -> Unit)? = null,
 ) {
     var anchor by remember(m.id, text, fontSize) { mutableStateOf<RdTimeAnchor?>(null) }
     val onLayout: (TextLayoutResult) -> Unit = { lr ->
@@ -563,15 +559,7 @@ private fun RdTimedText(
                             val off = layout?.getOffsetForPosition(pos) ?: return@detectTapGestures
                             annotated.getStringAnnotations(LINK_ANNOTATION, off, off)
                                 .firstOrNull()?.let { ann ->
-                                    // ROUND 89: a YouTube link offers
-                                    // Watch Together instead of leaving
-                                    // Tik for the browser; any other
-                                    // link still opens in the browser.
-                                    if (onYouTubeLink != null &&
-                                        WatchSync.parseUrl(ann.item)?.kind ==
-                                            WatchSync.Kind.YOUTUBE
-                                    ) onYouTubeLink(ann.item)
-                                    else openLinkInBrowser(ctx, ann.item)
+                                    openLinkInBrowser(ctx, ann.item)
                                 }
                         })
                     },
@@ -1350,10 +1338,6 @@ private fun RdBubbleRow(
      *  not tappable. */
     quoteTarget: TikuMessage? = null,
     onQuoteTap: () -> Unit = {},
-    /** ROUND 89: tapping a YouTube link inside this bubble offers
-     *  Watch Together — the caller (ChatScreen) opens the offer
-     *  sheet for the URL. Null = links open in the browser. */
-    onYouTubeLink: ((String) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     // ROUND 26: this bubble's text colour under the theme (on Default
@@ -1567,10 +1551,6 @@ private fun RdBubbleRow(
                                             fontFamily = emojiFont,
                                             timeColor = bubbleText.copy(alpha = 0.65f),
                                             showTicks = true,
-                                            // ROUND 89: a YouTube link in
-                                            // this bubble offers Watch
-                                            // Together (see onYouTubeLink).
-                                            onYouTubeLink = onYouTubeLink,
                                         )
                                         if (msgLink != null) {
                                             Spacer(Modifier.height(8.dp))
@@ -1582,10 +1562,6 @@ private fun RdBubbleRow(
                                                 descColor = bubbleText.copy(alpha = 0.72f),
                                                 hostColor = bubbleText.copy(alpha = 0.55f),
                                                 onLongPress = onMenu,
-                                                // ROUND 89: same YouTube
-                                                // -> Watch Together offer
-                                                // as the link text above.
-                                                onYouTubeTap = onYouTubeLink,
                                             )
                                         }
                                         // ROUND 63: no time row here —
@@ -2023,9 +1999,6 @@ private fun RdAiBubbleRow(
     textSp: Float,
     onMenu: () -> Unit,
     onOpenImage: (TikuMessage) -> Unit,
-    /** ROUND 89: same YouTube -> Watch Together offer as the
-     *  ordinary bubble (see RdBubbleRow.onYouTubeLink). */
-    onYouTubeLink: ((String) -> Unit)? = null,
 ) {
     Column(Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2091,9 +2064,6 @@ private fun RdAiBubbleRow(
                     fontSize = textSp.sp, fontFamily = rememberChatFontFamily(),
                     timeColor = aiInk.copy(alpha = 0.6f),
                     showTicks = false,
-                    // ROUND 89: same YouTube -> Watch Together offer
-                    // as the ordinary text bubble.
-                    onYouTubeLink = onYouTubeLink,
                 )
                 if (aiLink != null) {
                     Spacer(Modifier.height(8.dp))
@@ -2105,9 +2075,6 @@ private fun RdAiBubbleRow(
                         descColor = aiInk.copy(alpha = 0.72f),
                         hostColor = aiInk.copy(alpha = 0.55f),
                         onLongPress = onMenu,
-                        // ROUND 89: same YouTube -> Watch Together
-                        // offer as the ordinary text bubble.
-                        onYouTubeTap = onYouTubeLink,
                     )
                 }
                 // ROUND 63: no time row here — the time rides in
@@ -2212,7 +2179,7 @@ private fun RdGameCard(
                         Config.PREVIEW_UI_ONLY -> Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            // House rule (Moments/Watch): no WebView
+                            // House rule (Moments/game preview): no WebView
                             // under the screenshot harness — the card
                             // shows its static face instead.
                             EmojiGlyph("🎮", 40.dp)
@@ -2255,108 +2222,6 @@ private fun RdGameCard(
                 }
                 // ROUND 57 (Fix 1): the time at the game card's
                 // bottom-end corner, like every other bubble.
-                Row(
-                    Modifier.fillMaxWidth().padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    RdBubbleTime(m, color = GameCardInk.copy(alpha = 0.55f), showTicks = true)
-                }
-            }
-        }
-    }
-}
-
-/** ROUND 87 — one Watch Together invite message. The same cream
- *  card family as the game card (mine right, theirs left), but
- *  compact — there is no live preview to show (the player lives in
- *  the watch pane, not in the list): ▶ + "Watch together" + the
- *  video/page title + a live state line from the session doc.
- *  Tap opens the pane; an ended session says so instead of opening;
- *  a FAILED own send turns the tap into a retry. Long-press reaches
- *  the ordinary message menu. Old builds never see this card — they
- *  render the invite's fallback text bubble. */
-@Composable
-private fun RdWatchPartyCard(
-    m: TikuMessage,
-    person: Person,
-    session: WatchSession?,
-    isLatestInvite: Boolean,
-    onMenu: () -> Unit,
-    onOpen: () -> Unit,
-    onRetry: () -> Unit,
-) {
-    val failed = m.me && m.status == SendStatus.FAILED
-    // Only the latest invite can be active — a superseded invite's
-    // session doc may still read "waiting" on a stale snapshot, so
-    // the card trusts the thread order, not the doc, for "ended".
-    val ended = !isLatestInvite || session?.state == "ended"
-    val stateLine = when {
-        failed -> "Couldn't send · tap to retry"
-        ended -> "Session ended"
-        session?.hostLeft == true -> "Host left — session paused · tap to rejoin"
-        session?.state == "playing" -> "Playing now · tap to join"
-        session?.state == "paused" -> "Paused · tap to rejoin"
-        m.me -> "Waiting for ${person.name} to join · tap to watch"
-        else -> "${person.name} invited you to watch · tap to join"
-    }
-    Column(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = if (m.me) Arrangement.End else Arrangement.Start,
-        ) {
-            Column(
-                Modifier.width(264.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(GameCardCream)
-                    .border(1.dp, GameCardInk.copy(alpha = 0.16f), RoundedCornerShape(22.dp))
-                    .pointerInput(m.id, failed, ended) {
-                        detectTapGestures(
-                            onTap = {
-                                when {
-                                    failed -> onRetry()
-                                    ended -> AppState.toast("This watch session has ended")
-                                    else -> onOpen()
-                                }
-                            },
-                            onLongPress = { onMenu() },
-                        )
-                    }
-                    .padding(12.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier.size(34.dp).clip(CircleShape).background(GameCardInk),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            Icons.Filled.PlayArrow, null, Modifier.size(20.dp),
-                            tint = GameCardCream,
-                        )
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "Watch together",
-                            color = GameCardInk, fontSize = 14.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, fontFamily = InterTight,)
-                        Text(
-                            watchDisplayTitle(m),
-                            color = GameCardInk.copy(alpha = 0.55f), fontSize = 11.5.sp, fontFamily = PoppinsFamily,
-                            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,)
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    stateLine,
-                    color = GameCardInk.copy(alpha = 0.7f), fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold, fontFamily = PoppinsFamily,)
-                if (m.me && m.status == SendStatus.SENDING) {
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "Sending…", color = GameCardInk.copy(alpha = 0.5f),
-                        fontSize = 11.5.sp, fontFamily = PoppinsFamily,)
-                }
                 Row(
                     Modifier.fillMaxWidth().padding(top = 8.dp),
                     horizontalArrangement = Arrangement.End,
@@ -3226,7 +3091,12 @@ fun ChatScreen(threadId: String) {
     // refire) or flicker null<->present. This wrapper runs ONLY the
     // threads collection; the full screen (with all its hooks) composes
     // only when the thread exists, so hook order can never break.
-    BackHandler { AppState.go(Screen.Home) }
+    // ROUND 95: same sheet-first Back guard as the companion — an
+    // open sheet closes before Back leaves the chat.
+    BackHandler {
+        if (AppState.sheetContent != null) AppState.closeSheet()
+        else AppState.go(Screen.Home)
+    }
     val threads by AppState.threads.collectAsState()
     val thread = threads.firstOrNull { it.id == threadId }
     if (thread == null) {
@@ -3394,26 +3264,6 @@ private fun RdChatContent(thread: ChatThread) {
      *  (GamePlayer.kt), or null. Only ever set for a LOADED game —
      *  the card gates the tap (unloaded → fetchMedia first). */
     var gamePlayerMsg by remember { mutableStateOf<TikuMessage?>(null) }
-    /** ROUND 87: the invite message whose watch pane is open (or
-     *  null). Keyed on threadId like the Nikah open flags — switching
-     *  chats never carries an open pane across. */
-    var watchMsg by remember(threadId) { mutableStateOf<TikuMessage?>(null) }
-    /** ROUND 90: the watch session this device has dismissed the
-     *  rejoin banner for. Closing the pane (Back or ✕) dismisses
-     *  the banner for that session — the chat comes back perfectly
-     *  clean (the owner's "watermark" complaint: the banner had no
-     *  way to go away, and a Back-leave keeps the session "active"
-     *  forever). A new session has a new id and shows it again;
-     *  the invite card always remains a way back in. */
-    var watchBannerDismissedId by remember(threadId) { mutableStateOf<String?>(null) }
-    /** ROUND 87: the URL entry sheet is open. */
-    var watchUrlOpen by remember(threadId) { mutableStateOf(false) }
-    /** ROUND 89: a YouTube link tapped in a plain message — the
-     *  "Watch together?" offer sheet is open for this URL. */
-    var watchLinkUrl by remember(threadId) { mutableStateOf<String?>(null) }
-    /** ROUND 87: the id of the invite whose send just landed — the
-     *  pane opens on it once the message is in the thread. */
-    var pendingWatchMsgId by remember(threadId) { mutableStateOf<String?>(null) }
     /** ROUND 68 (WS9): the full profile picture is open. */
     var showPhoto by remember { mutableStateOf(false) }
     // ---- ROUND 60: Nikah ceremony (Nikah.kt / NikahUi.kt) ----
@@ -3441,34 +3291,6 @@ private fun RdChatContent(thread: ChatThread) {
     // with the chat (they used to live for the whole process).
     DisposableEffect(threadId) {
         onDispose { NikahStore.unwatch(threadId) }
-    }
-    /** ROUND 87: the live Watch Together session for THIS chat
-     *  (WatchPartyStore's doc listener) + the latest invite in the
-     *  thread. Only the latest invite can be active — the store
-     *  follows its doc id, and the card reads "Session ended" for
-     *  every superseded invite. The listener is attached while this
-     *  chat is open and removed on leaving it (one listener per
-     *  participant — WS-4); a new invite re-keys it, so there is
-     *  never more than one live. */
-    val watchSession by WatchPartyStore.flow(threadId).collectAsState()
-    val latestWatchMsg = thread.messages.lastOrNull { it.watchparty }
-    val myUid = if (Config.PREVIEW_UI_ONLY) "me" else FirebaseEngine.myUid()
-    DisposableEffect(threadId, latestWatchMsg?.id) {
-        val sid = latestWatchMsg?.id
-        if (sid != null) WatchPartyStore.watch(threadId, sid)
-        onDispose { WatchPartyStore.unwatch(threadId) }
-    }
-    // ROUND 87: open the pane on the invite whose send just landed
-    // (the local copy is in the thread from the moment the send
-    // stages, so this fires on the send's own echo at the latest).
-    LaunchedEffect(pendingWatchMsgId, thread.messages.size) {
-        val pid = pendingWatchMsgId ?: return@LaunchedEffect
-        val m = thread.messages.firstOrNull { it.id == pid }
-        if (m != null) {
-            watchMsg = m
-            watchBannerDismissedId = null
-            pendingWatchMsgId = null
-        }
     }
     var camChooserOpen by remember { mutableStateOf(false) }
     /** ROUND 83: the in-app camera overlay (CameraCapture.kt) is open. */
@@ -4684,10 +4506,7 @@ private fun RdChatContent(thread: ChatThread) {
                     start = 16.dp, end = 16.dp,
                     // top stays generous: the glass header still floats
                     // over the list's first screenful (designed look).
-                    // ROUND 87: the watch pane (below) occupies the
-                    // list's top while open — the list starts under it.
-                    top = (if (thread.pinnedMsgIds.isNotEmpty()) 148.dp else 96.dp) +
-                        if (watchMsg != null) WATCH_PANE_HEIGHT_DP.dp else 0.dp,
+                    top = if (thread.pinnedMsgIds.isNotEmpty()) 148.dp else 96.dp,
                     // bottom is now just breathing room — the composer's
                     // bound is the Box padding above, not a guess here.
                     bottom = 14.dp,
@@ -4813,23 +4632,6 @@ private fun RdChatContent(thread: ChatThread) {
                                 onPlay = { gamePlayerMsg = m },
                                 onRetry = { AppState.repo.retrySend(threadId, m.id) },
                             )
-                            // ROUND 87: a Watch Together invite renders
-                            // as its own cream card (never the AI bubble,
-                            // never the raw link) — see RdWatchPartyCard.
-                            m.watchparty -> RdWatchPartyCard(
-                                m = m, person = person,
-                                session = watchSession,
-                                isLatestInvite = m.id == latestWatchMsg?.id,
-                                onMenu = { menuMsg = m },
-                                onOpen = {
-                                    watchMsg = m
-                                    // ROUND 90: an explicit open
-                                    // clears any earlier dismissal —
-                                    // closing again re-dismisses.
-                                    watchBannerDismissedId = null
-                                },
-                                onRetry = { AppState.repo.retrySend(threadId, m.id) },
-                            )
                             // ROUND 60: Nikah ceremony cards (invite /
                             // keepsake) render as centred ceremony cards,
                             // never as bubbles — the doc is a plain text
@@ -4852,9 +4654,6 @@ private fun RdChatContent(thread: ChatThread) {
                                 m = m, theme = chatTheme, textSp = textSp,
                                 onMenu = { menuMsg = m },
                                 onOpenImage = { vm -> viewerMsg = vm },
-                                // ROUND 89: a YouTube link in Tika's
-                                // bubble offers Watch Together too.
-                                onYouTubeLink = { watchLinkUrl = it },
                             )
                             else -> RdBubbleRow(
                                 i = idx,
@@ -4982,9 +4781,6 @@ private fun RdChatContent(thread: ChatThread) {
                                 // ROUND 22 (insta port): pop only while
                                 // this tail arrival is inside its window
                                 animateIn = m.id in popFresh,
-                                // ROUND 89: a YouTube link in this bubble
-                                // offers Watch Together (see watchLinkUrl).
-                                onYouTubeLink = { watchLinkUrl = it },
                             )
                         }
                         // ROUND 18 — "Seen" / "Sent" caption (IG-style)
@@ -5122,26 +4918,6 @@ private fun RdChatContent(thread: ChatThread) {
                         Text("${thread.pinnedMsgIds.size} pinned", fontSize = 11.5.sp, color = RdSub, fontFamily = PoppinsFamily)
                     }
                 }
-            }
-            // ---- ROUND 87: the watch pane — player/browser on top of
-            // the SAME thread + composer (not a second chat). It is a
-            // child of this header column, so it stacks under the top
-            // bar + pinned strip, and the list's top padding (above)
-            // keeps the first message below it. ----
-            watchMsg?.let { wm ->
-                WatchTogetherPane(
-                    chatId = threadId, msg = wm, session = watchSession,
-                    role = if (wm.me || (myUid.isNotEmpty() && myUid == wm.senderUid)) "host" else "guest",
-                    myUid = myUid, peerName = thread.displayName, peerUid = person.uid,
-                    // ROUND 90: closing the pane (Back or ✕) also
-                    // dismisses the rejoin banner for this session —
-                    // the chat must come back exactly as it was,
-                    // with nothing left floating on it.
-                    onClose = {
-                        watchMsg = null
-                        watchBannerDismissedId = watchSession?.id ?: wm.id
-                    },
-                )
             }
         }
 
@@ -5649,81 +5425,6 @@ private fun RdChatContent(thread: ChatThread) {
             }
         }
 
-        // ---- ROUND 87: Watch Together rejoin banner — floats directly
-        // above the composer while a session is live and the pane is
-        // closed (same position as the Nikah banner; offset when both
-        // are live so they never stack on each other). ----
-        // ROUND 90: the banner obeys watchBannerShouldShow — a
-        // session this device dismissed (by closing the pane, or by
-        // the ✕ chip beside the pill) never leaves it floating on
-        // the chat. R87/R89 had NO dismissal at all: a Back-leave
-        // parks the session active forever, so the banner stayed
-        // forever — the owner's "watermark".
-        val watchBannerMsg = latestWatchMsg
-        if (watchBannerMsg != null && watchBannerShouldShow(
-                watchSession, watchMsg != null, true, watchBannerDismissedId,
-            )
-        ) {
-            val bannerMsg = watchBannerMsg
-            Box(
-                Modifier.align(Alignment.BottomCenter)
-                    .padding(
-                        bottom = composerHeight +
-                            if (nikahSession?.active == true && !nikahOpen) 56.dp else 0.dp,
-                    ),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        Modifier.weight(1f)
-                            .clip(RoundedCornerShape(999.dp)).background(RdCard)
-                            .pointerInput(bannerMsg.id) {
-                                detectTapGestures(onTap = {
-                                    watchMsg = bannerMsg
-                                    watchBannerDismissedId = null
-                                })
-                            }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Filled.PlayArrow, null, Modifier.size(15.dp), tint = RdRose)
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            "Watching together · ${watchDisplayTitle(bannerMsg)}",
-                            color = Color.White, fontSize = 13.sp, fontFamily = PoppinsFamily,
-                            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            "Rejoin", color = RdRose, fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold, fontFamily = PoppinsFamily,
-                            maxLines = 1,
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    // ROUND 90: dismiss for THIS session — the pill
-                    // is the way in, this is the way to make it go
-                    // away without joining.
-                    Box(
-                        Modifier.size(32.dp).clip(CircleShape).background(RdCard)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { watchBannerDismissedId = watchSession?.id },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            Icons.Filled.Close, null, Modifier.size(15.dp),
-                            tint = RdSub,
-                        )
-                    }
-                }
-            }
-        }
-
         // ---- attachment sheet: the file's glass sheet ----
         // ROUND 15: Photo / Video / Audio file rows. The keyboard is
         // dismissed the moment this opens (see the attachOpen effect), so
@@ -5801,31 +5502,6 @@ private fun RdChatContent(thread: ChatThread) {
                         Spacer(Modifier.width(10.dp))
                         Text(
                             if (nikahSession?.active == true) "In progress — tap to rejoin" else "Live ceremony, together",
-                            color = RdSub, fontSize = 12.sp, fontFamily = PoppinsFamily,
-                        )
-                    }
-                    // ROUND 87: the Watch Together entry — inside a 1:1
-                    // chat only (this sheet exists only on the 1:1 chat
-                    // screen). A live session re-opens; otherwise the
-                    // URL sheet starts one and lands the invite card.
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth().rdPress {
-                            attachOpen = false
-                            if (watchSession?.active == true && latestWatchMsg != null) {
-                                watchMsg = latestWatchMsg
-                                watchBannerDismissedId = null
-                            } else {
-                                watchUrlOpen = true
-                            }
-                        }.padding(16.dp),
-                    ) {
-                        Icon(Icons.Filled.PlayArrow, null, tint = Color.White, modifier = Modifier.size(21.dp))
-                        Spacer(Modifier.width(12.dp))
-                        Text("Watch together", color = Color.White, fontSize = 15.sp, fontFamily = PoppinsFamily)
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            if (watchSession?.active == true) "In progress — tap to rejoin" else "YouTube or any web page, in sync",
                             color = RdSub, fontSize = 12.sp, fontFamily = PoppinsFamily,
                         )
                     }
@@ -5993,49 +5669,6 @@ private fun RdChatContent(thread: ChatThread) {
                             poster = videoPosterThumb(f), vo = vo,
                         ),
                     )
-                },
-            )
-        }
-
-        // ---- ROUND 87: the Watch Together URL entry sheet (topmost) ----
-        // Start sends the invite through the repo; the pane opens on
-        // the landed message id (see pendingWatchMsgId above). The
-        // supersede target is the latest invite, and only while its
-        // session is still active — a new invite ends the old one.
-        if (watchUrlOpen) {
-            WatchUrlSheet(
-                initial = "",
-                onDismiss = { watchUrlOpen = false },
-                onStart = { url ->
-                    watchUrlOpen = false
-                    AppState.repo.sendWatchParty(
-                        threadId, url,
-                        latestWatchMsg?.id?.takeIf { watchSession?.active == true },
-                    ) { msgId -> pendingWatchMsgId = msgId }
-                },
-            )
-        }
-
-        // ---- ROUND 89: the link -> Watch Together offer (topmost) ----
-        // A YouTube link tapped in a plain message lands here instead
-        // of the external browser. "Watch together" starts a session
-        // exactly like the attach-sheet flow above (same repo call,
-        // same pane-on-land); "Open in browser" keeps the old tap.
-        if (watchLinkUrl != null) {
-            val offerUrl = watchLinkUrl!!
-            WatchLinkSheet(
-                url = offerUrl,
-                onDismiss = { watchLinkUrl = null },
-                onWatchTogether = {
-                    watchLinkUrl = null
-                    AppState.repo.sendWatchParty(
-                        threadId, offerUrl,
-                        latestWatchMsg?.id?.takeIf { watchSession?.active == true },
-                    ) { msgId -> pendingWatchMsgId = msgId }
-                },
-                onOpenBrowser = {
-                    watchLinkUrl = null
-                    openLinkInBrowser(ctx, offerUrl)
                 },
             )
         }

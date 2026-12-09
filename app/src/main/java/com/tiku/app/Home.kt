@@ -1221,6 +1221,19 @@ private fun SettingsMain(
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 24.dp, bottom = 210.dp),
     ) {
         item { Title("Settings") }
+        // ROUND 95 (owner order): "AI chats" was buried in the Owner
+        // section at the bottom — he couldn't find the button. For
+        // the owner it now sits at the very TOP of Settings, first
+        // row under the title. Non-owners never see it; the consent
+        // flow behind it is unchanged.
+        if (OwnerState.isOwner) {
+            item {
+                NavRow(
+                    "AI chats",
+                    "Request access to a user's AI chat — you see it only if they approve",
+                ) { onAiChats() }
+            }
+        }
         item {
             // ROUND 18 (owner order): in-app updates — an "App update" row
             // for EVERY user. The sub shows this install's CI build

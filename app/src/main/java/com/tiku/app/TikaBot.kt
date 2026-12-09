@@ -983,7 +983,16 @@ private val BotReactions = listOf("❤️", "😂", "😮", "😢", "😡", "�
 
 @Composable
 fun TikaBotScreen() {
-    BackHandler { AppState.go(Screen.Home) }
+    // ROUND 95 (owner bug): Back from the companion's details /
+    // customisation sheet exited the whole AI chat. The sheet host's
+    // BackHandler should win by composition order, but registration
+    // order across recompositions isn't guaranteed — so the screen
+    // handler itself closes an open sheet first; only a further
+    // Back leaves the chat.
+    BackHandler {
+        if (AppState.sheetContent != null) AppState.closeSheet()
+        else AppState.go(Screen.Home)
+    }
     val ctx = LocalContext.current
     // ROUND 71 (Fix 3): this screen no longer owns a coroutine scope
     // for AI work — its only launches were the AI jobs, and those
