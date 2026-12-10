@@ -2635,7 +2635,7 @@ fun RdChatInput(
     // order) — the mirror starts emoji-free even when an old draft
     // or an edit prefill still carries some (the effect below then
     // syncs the caller's state to the stripped text).
-    var tfv by remember {
+    var tfv: TextFieldValue by remember {
         val clean = EmojiBlock.strip(value)
         mutableStateOf(TextFieldValue(clean, TextRange(clean.length)))
     }

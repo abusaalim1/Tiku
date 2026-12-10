@@ -66,8 +66,8 @@ object EmojiBlock {
 
     /**
      * [text] with every emoji removed. Keycap sequences
-     * (digit/#/* + optional FE0F + 20E3) go whole, base included;
-     * a bare digit/#/* is ordinary text and stays. A ZWJ (200D)
+     * (digit, # or * plus optional FE0F plus 20E3) go whole, base included;
+     * a bare digit, # or * is ordinary text and stays. A ZWJ (200D)
      * is dropped only when it touches a removed emoji on either
      * side — Indic conjunct ZWJs survive.
      */
