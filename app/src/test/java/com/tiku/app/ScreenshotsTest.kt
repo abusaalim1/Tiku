@@ -4125,6 +4125,58 @@ class ScreenshotsTest {
         )
     }
 
+    /**
+     * ROUND 98 — send-speed contracts (no UI): the chat-touch plan
+     * folded into the message batch, the chunk-count math the
+     * batched upload relies on, and Crypto.encryptBytes producing
+     * wire-identical ciphertext the OLD decrypt path opens (the
+     * media format old builds read is unchanged).
+     */
+    @Test fun sendSpeedContractR98() {
+        // Typing leaf cleared ONLY when a stamp is outstanding —
+        // never an unconditional extra write behind a message.
+        org.junit.Assert.assertEquals(
+            ChatTouchPlan(clearTyping = false, liftHide = false),
+            chatTouchPlan(typingOutstanding = false, hiddenForMs = 0L, liftHide = true),
+        )
+        org.junit.Assert.assertEquals(
+            ChatTouchPlan(clearTyping = true, liftHide = false),
+            chatTouchPlan(typingOutstanding = true, hiddenForMs = 0L, liftHide = true),
+        )
+        // Sending lifts my hide; a call event (liftHide=false) never does.
+        org.junit.Assert.assertEquals(
+            ChatTouchPlan(clearTyping = false, liftHide = true),
+            chatTouchPlan(typingOutstanding = false, hiddenForMs = 123L, liftHide = true),
+        )
+        org.junit.Assert.assertEquals(
+            ChatTouchPlan(clearTyping = true, liftHide = false),
+            chatTouchPlan(typingOutstanding = true, hiddenForMs = 123L, liftHide = false),
+        )
+        // Chunk math: exact multiples, one-past, and the 64 MB cap
+        // staying far under Firestore's 400-write batch limit (so
+        // one pipelined commit always carries the whole upload).
+        org.junit.Assert.assertEquals(1, MediaStore.chunkCount(1))
+        org.junit.Assert.assertEquals(1, MediaStore.chunkCount(MediaStore.CHUNK_BYTES))
+        org.junit.Assert.assertEquals(2, MediaStore.chunkCount(MediaStore.CHUNK_BYTES + 1))
+        org.junit.Assert.assertTrue(
+            MediaStore.chunkCount(64 * 1024 * 1024 + 16) < 400,
+        )
+        // encryptBytes: raw ciphertext (+16-byte GCM tag) that the
+        // existing decrypt opens — same key, same IV shape, same
+        // wire bytes as the Base64 path it replaced.
+        val key = javax.crypto.spec.SecretKeySpec(ByteArray(32) { it.toByte() }, "AES")
+        val plain = ByteArray(100_000) { (it % 251).toByte() }
+        val (iv, ct) = Crypto.encryptBytes(key, plain)
+        org.junit.Assert.assertEquals(plain.size + 16, ct.size)
+        org.junit.Assert.assertEquals(12, Crypto.unb64(iv).size)
+        org.junit.Assert.assertArrayEquals(
+            plain, Crypto.decrypt(key, iv, Crypto.b64(ct)),
+        )
+        // And the old encrypt() output still decrypts the same way.
+        val (iv2, ct2) = Crypto.encrypt(key, plain)
+        org.junit.Assert.assertArrayEquals(plain, Crypto.decrypt(key, iv2, ct2))
+    }
+
     @Test fun shot151_companionComposerVisibleNoNavPill() {
         // ROUND 96 companion leg: the real Tika chat keeps its
         // composer and last message fully visible, no nav pill.

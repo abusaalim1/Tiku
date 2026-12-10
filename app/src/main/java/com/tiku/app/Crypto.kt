@@ -275,6 +275,23 @@ object Crypto {
     fun encryptText(key: SecretKey, text: String): Pair<String, String> =
         encrypt(key, text.toByteArray(Charsets.UTF_8))
 
+    /**
+     * ROUND 98 — media encrypt WITHOUT the Base64 round trip. The old
+     * media path called [encrypt] (which Base64-encodes the whole
+     * ciphertext) and then immediately Base64-DECODED it back to bytes
+     * for chunking: for a 64 MB video that is an ~85 MB string built
+     * and torn down on the send path, for nothing. Same cipher, same
+     * fresh random 12-byte IV, same GCM tag — the wire bytes are
+     * identical; only the pointless encode/decode pair is gone.
+     * Returns Pair(ivB64, rawCiphertext).
+     */
+    fun encryptBytes(key: SecretKey, plain: ByteArray): Pair<String, ByteArray> {
+        val iv = randomBytes(12)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+        return b64(iv) to cipher.doFinal(plain)
+    }
+
     fun decryptText(key: SecretKey, ivB64: String, ctB64: String): String =
         String(decrypt(key, ivB64, ctB64), Charsets.UTF_8)
 }

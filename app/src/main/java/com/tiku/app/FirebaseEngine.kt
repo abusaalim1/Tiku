@@ -27,6 +27,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -113,6 +114,25 @@ internal fun mergePendingById(
     if (extra.isEmpty()) return base
     return (base + extra).sortedBy { it.tsMs }
 }
+
+/**
+ * ROUND 98 — which chat-doc side effects ride a send's WriteBatch
+ * (see FirebaseEngine.chatTouchUpdates). Pure + top-level so the
+ * harness can pin the contract: the typing leaf is cleared ONLY
+ * when a stamp is actually outstanding (the old touchChat deleted
+ * it unconditionally — an extra write behind every message), and
+ * my hide lifts ONLY on a real send, never on a call event.
+ */
+internal data class ChatTouchPlan(val clearTyping: Boolean, val liftHide: Boolean)
+
+internal fun chatTouchPlan(
+    typingOutstanding: Boolean,
+    hiddenForMs: Long,
+    liftHide: Boolean,
+): ChatTouchPlan = ChatTouchPlan(
+    clearTyping = typingOutstanding,
+    liftHide = liftHide && hiddenForMs > 0L,
+)
 
 object FirebaseEngine : ChatRepo {
     lateinit var appCtx: Context
@@ -3419,13 +3439,16 @@ object FirebaseEngine : ChatRepo {
                 docData["ksCt"] = ksCt
                 docData["ksIv"] = ksIv
             }
-            msgRef(id, local.id).set(docData).await()
+            // ROUND 98: one batch commit, like deliverText.
+            val batch = db.batch()
+            batch.set(msgRef(id, local.id), docData)
+            batch.update(chatRef(id), chatTouchUpdates(id, liftHide = true))
+            batch.commit().await()
             AppState.setMessageStatus(id, local.id, SendStatus.SENT)
             PushSender.notifyMessage(id, peerUid, local.id, "text", ct, iv)
-            liftHideOnSend(id)
-            touchChat(id)
             onLanded(local.id)
         } catch (e: Exception) {
+            forgetChatDoc(id) // ROUND 98: next attempt re-ensures the chat doc
             // ROUND 63: failures PROPAGATE to deliverNikahCard's retry
             // loop (marking FAILED + the toast happen there, once,
             // after the last attempt) — never swallowed per attempt.
@@ -3463,7 +3486,20 @@ object FirebaseEngine : ChatRepo {
             (snap.getLong("mediaChunks") ?: 0L) > 0L
     }
 
-    private suspend fun deliverText(id: String, peerUid: String, local: TikuMessage) {
+    /**
+     * ROUND 98 — [redelivery] distinguishes a FIRST attempt (freshly
+     * staged, client-minted UUID doc id that cannot exist on the
+     * server yet) from a re-delivery (tap-to-retry / outbox drain,
+     * where an earlier attempt may actually have landed). The R95
+     * already-delivered GET ran before EVERY send: a full extra
+     * server round trip in front of the message write, on every
+     * message, to guard a case a first attempt cannot be in. First
+     * attempts now write immediately; re-deliveries keep the guard
+     * exactly as R95 shipped it.
+     */
+    private suspend fun deliverText(
+        id: String, peerUid: String, local: TikuMessage, redelivery: Boolean = false,
+    ) {
         outboxInFlight += local.id
         try {
             ensureChatDoc(id, peerUid)
@@ -3483,12 +3519,17 @@ object FirebaseEngine : ChatRepo {
             // ROUND 37: same additive discipline for AI authorship —
             // `ai` is written only on Tika's own messages.
             if (local.ai) docData["ai"] = true
-            if (alreadyDelivered(id, local.id)) {
+            if (redelivery && alreadyDelivered(id, local.id)) {
                 AppState.setMessageStatus(id, local.id, SendStatus.SENT)
                 OutboxStore.remove(local.id)
                 return
             }
-            msgRef(id, local.id).set(docData).await()
+            // ROUND 98: message + chat touch in ONE batch commit —
+            // one round trip total (see chatTouchUpdates).
+            val batch = db.batch()
+            batch.set(msgRef(id, local.id), docData)
+            batch.update(chatRef(id), chatTouchUpdates(id, liftHide = true))
+            batch.commit().await()
             AppState.setMessageStatus(id, local.id, SendStatus.SENT)
             // ROUND 78 (WS-3): the write landed — the outbox entry has
             // done its job (a later drain must never resend this id).
@@ -3500,9 +3541,11 @@ object FirebaseEngine : ChatRepo {
             PushSender.notifyMessage(
                 id, peerUid, local.id,
                 if (local.ai) "ai_text" else "text", ct, iv)
-            liftHideOnSend(id)
-            touchChat(id)
         } catch (e: Exception) {
+            // ROUND 98: a failed batch may mean the chat doc is gone
+            // server-side — forget the cached ensure so the retry /
+            // drain re-creates it before writing (chatTouchUpdates).
+            forgetChatDoc(id)
             Log.e("TikuSend", "text send failed in chat $id (msg ${local.id})", e)
             AppState.setMessageStatus(id, local.id, SendStatus.FAILED)
             AppState.toast("Couldn't send — ${sendFailureReason(e)}")
@@ -3511,6 +3554,66 @@ object FirebaseEngine : ChatRepo {
             // drain retries it on reconnect / next launch); only the
             // in-flight mark clears.
             outboxInFlight -= local.id
+        }
+    }
+
+
+    /**
+     * ROUND 98 — photo staging off the UI thread. The old shape
+     * compressed the bitmap AND wrote the staged file
+     * SYNCHRONOUSLY on the caller's (UI) thread, before the bubble
+     * even rendered: a large photo froze the chat for the whole
+     * JPEG encode. Now the outbox entry is persisted FIRST (with
+     * the staged path it will point at), the bubble renders
+     * instantly, and compress + stage-write run on
+     * Dispatchers.Default before delivery.
+     *
+     * Durability is at least the old behaviour: a kill during the
+     * old synchronous compress lost the send with no trace at all;
+     * a kill during the async staging leaves the outbox entry, and
+     * the drain rebuilds a visible FAILED placeholder (ROUND 79)
+     * instead of silence. The staged file is written to a temp
+     * name and renamed, so a drain can never read a half-written
+     * JPEG. A staging-write failure still delivers from memory in
+     * this session, exactly as before.
+     */
+    private fun stagePhotoAndDeliver(
+        id: String, peerUid: String, local: TikuMessage, bmp: Bitmap,
+    ) {
+        val staged = File(appCtx.cacheDir, "outbox_${local.id}.jpg")
+        OutboxStore.enqueue(
+            OutboxStore.PendingSend(
+                msgId = local.id, chatId = id, kind = "image", tsMs = local.tsMs,
+                localPath = staged.absolutePath,
+                vo = local.vo, ai = local.ai,
+            ),
+        )
+        outboxInFlight += local.id
+        AppState.upsertMessage(id, local)
+        AppState.requestTailScroll(id, local.id)
+        scope.launch {
+            val bytes = runCatching {
+                withContext(Dispatchers.Default) {
+                    val b = MediaStore.compressPhoto(bmp)
+                    runCatching {
+                        val tmp = File(appCtx.cacheDir, "outbox_${local.id}.jpg.tmp")
+                        tmp.writeBytes(b)
+                        if (!tmp.renameTo(staged)) {
+                            staged.writeBytes(b)
+                            tmp.delete()
+                        }
+                    }
+                    b
+                }
+            }.getOrNull()
+            if (bytes == null) {
+                Log.e("TikuSend", "photo compress failed in chat $id (msg ${local.id})")
+                AppState.setMessageStatus(id, local.id, SendStatus.FAILED)
+                AppState.toast("Couldn't send — the photo couldn't be prepared")
+                outboxInFlight -= local.id
+            } else {
+                deliverMedia(id, peerUid, local, bytes)
+            }
         }
     }
 
@@ -3529,27 +3632,9 @@ object FirebaseEngine : ChatRepo {
             tsMs = System.currentTimeMillis(), status = SendStatus.SENDING,
             vo = vo?.takeIf { it in 1..2 },
         )
-        // ROUND 78 (WS-3): a photo's payload exists only as a bitmap
-        // in memory — stage the compressed bytes to a cache file and
-        // persist the outbox entry SYNCHRONOUSLY, before the delivery
-        // coroutine exists, so the send survives process death from
-        // this instant (see OutboxStore). If the staging write itself
-        // fails the entry carries no path and a later drain drops it;
-        // the in-session delivery below still runs from memory.
-        val bytes = MediaStore.compressPhoto(bmp)
-        val staged = File(appCtx.cacheDir, "outbox_${local.id}.jpg")
-        val stagedOk = runCatching { staged.writeBytes(bytes); true }.getOrDefault(false)
-        OutboxStore.enqueue(
-            OutboxStore.PendingSend(
-                msgId = local.id, chatId = id, kind = "image", tsMs = local.tsMs,
-                localPath = if (stagedOk) staged.absolutePath else null,
-                vo = local.vo,
-            ),
-        )
-        outboxInFlight += local.id
-        AppState.upsertMessage(id, local)
-        AppState.requestTailScroll(id, local.id)
-        scope.launch { deliverMedia(id, th.person.uid, local, bytes) }
+        // ROUND 78 (WS-3) + ROUND 98: outbox entry first, bubble
+        // instantly, compress/stage async — see stagePhotoAndDeliver.
+        stagePhotoAndDeliver(id, th.person.uid, local, bmp)
     }
 
     /** ROUND 37: the AI (Tika) image send — Gemini's generated bitmap
@@ -3564,22 +3649,9 @@ object FirebaseEngine : ChatRepo {
             tsMs = System.currentTimeMillis(), status = SendStatus.SENDING,
             ai = true,
         )
-        // ROUND 78 (WS-3): staged bytes + outbox entry, exactly like
-        // sendPhotoVo — an AI image in flight is a send like any other.
-        val bytes = MediaStore.compressPhoto(bmp)
-        val staged = File(appCtx.cacheDir, "outbox_${local.id}.jpg")
-        val stagedOk = runCatching { staged.writeBytes(bytes); true }.getOrDefault(false)
-        OutboxStore.enqueue(
-            OutboxStore.PendingSend(
-                msgId = local.id, chatId = id, kind = "image", tsMs = local.tsMs,
-                localPath = if (stagedOk) staged.absolutePath else null,
-                ai = true,
-            ),
-        )
-        outboxInFlight += local.id
-        AppState.upsertMessage(id, local)
-        AppState.requestTailScroll(id, local.id)
-        scope.launch { deliverMedia(id, th.person.uid, local, bytes) }
+        // ROUND 78 (WS-3) + ROUND 98: an AI image in flight is a
+        // send like any other — see stagePhotoAndDeliver.
+        stagePhotoAndDeliver(id, th.person.uid, local, bmp)
     }
 
     /** ROUND 41: the game send — Tika's validated HTML file rides the
@@ -3648,7 +3720,9 @@ object FirebaseEngine : ChatRepo {
         AppState.upsertMessage(id, local)
         AppState.requestTailScroll(id, local.id)
         scope.launch {
-            val bytes = runCatching { audioFile.readBytes() }.getOrNull()
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching { audioFile.readBytes() }.getOrNull()
+            }
             if (bytes == null) {
                 Log.e("TikuSend", "voice send failed in chat $id: recording unreadable")
                 AppState.setMessageStatus(id, local.id, SendStatus.FAILED)
@@ -3754,7 +3828,9 @@ object FirebaseEngine : ChatRepo {
         AppState.upsertMessage(id, local)
         AppState.requestTailScroll(id, local.id)
         scope.launch {
-            val bytes = runCatching { file.readBytes() }.getOrNull()
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching { file.readBytes() }.getOrNull()
+            }
             if (bytes == null) {
                 Log.e("TikuSend", "$kind send failed in chat $id: file unreadable")
                 AppState.setMessageStatus(id, local.id, SendStatus.FAILED)
@@ -3840,7 +3916,13 @@ object FirebaseEngine : ChatRepo {
     }
 
     /** Shared media delivery: encrypt -> doc under the LOCAL id -> chunk upload. */
-    private suspend fun deliverMedia(id: String, peerUid: String, local: TikuMessage, plainBytes: ByteArray) {
+    /** ROUND 98: [redelivery] as in deliverText — first attempts
+     *  skip the pre-write server reads entirely; re-deliveries keep
+     *  the R95 guards, merged into ONE get (below). */
+    private suspend fun deliverMedia(
+        id: String, peerUid: String, local: TikuMessage, plainBytes: ByteArray,
+        redelivery: Boolean = false,
+    ) {
         outboxInFlight += local.id
         val kind = when (local.kind) {
             MsgKind.IMAGE -> "image"; MsgKind.VIDEO -> "video"; MsgKind.AUDIO -> "audio"
@@ -3851,8 +3933,13 @@ object FirebaseEngine : ChatRepo {
             ensureChatDoc(id, peerUid)
             val key = convKeyOrNull(id, peerUid)
                 ?: throw IllegalStateException("encryption key not ready — the other person may not have finished setting up")
-            val (iv, ctB64) = Crypto.encrypt(key, plainBytes)
-            val ctBytes = Crypto.unb64(ctB64)
+            // ROUND 98: encrypt on Default (the engine scope is
+            // Main — a 64 MB AES-GCM there froze the UI) and take
+            // the raw ciphertext bytes, no Base64 round trip
+            // (Crypto.encryptBytes; wire bytes identical).
+            val (iv, ctBytes) = withContext(Dispatchers.Default) {
+                Crypto.encryptBytes(key, plainBytes)
+            }
             val ref = msgRef(id, local.id)
             val docData = mutableMapOf<String, Any?>(
                 "senderId" to uid, "kind" to kind, "ct" to "", "iv" to iv,
@@ -3878,27 +3965,47 @@ object FirebaseEngine : ChatRepo {
                 docData["game"] = true
                 docData["gtitle"] = local.gameTitle
             }
-            if (alreadyDelivered(id, local.id)) {
-                AppState.setMessageStatus(id, local.id, SendStatus.SENT)
-                OutboxStore.remove(local.id)
-                if (local.kind == MsgKind.IMAGE) {
-                    runCatching { File(appCtx.cacheDir, "outbox_${local.id}.jpg").delete() }
+            // ROUND 98: a FIRST attempt's doc id is freshly minted —
+            // it cannot exist, cannot be delivered, cannot be a stub:
+            // both pre-write GETs the old code awaited here (the R95
+            // already-delivered guard AND the stub probe — two
+            // sequential round trips before the first chunk moved)
+            // are skipped. A re-delivery answers both questions from
+            // ONE snapshot.
+            var stubExists = false
+            if (redelivery) {
+                val snap = runCatching { ref.get().await() }.getOrNull()
+                val delivered = snap != null && snap.exists() && (
+                    snap.getBoolean("delAll") == true ||
+                        !snap.getString("ct").isNullOrEmpty() ||
+                        (snap.getLong("mediaChunks") ?: 0L) > 0L
+                    )
+                if (delivered) {
+                    AppState.setMessageStatus(id, local.id, SendStatus.SENT)
+                    OutboxStore.remove(local.id)
+                    if (local.kind == MsgKind.IMAGE) {
+                        runCatching { File(appCtx.cacheDir, "outbox_${local.id}.jpg").delete() }
+                    }
+                    return
                 }
-                return
+                stubExists = snap?.exists() == true
             }
             // ROUND 95: a stub doc from a died-mid-upload attempt gets
             // a MERGE set without the social fields, so reactions /
             // stars / seen / deleted-for-me accumulated since are
             // never wiped by the retry.
-            val stubExists = runCatching { ref.get().await().exists() }.getOrDefault(false)
+            // ROUND 98: doc + chat touch commit as one batch.
+            val batch = db.batch()
             if (stubExists) {
                 docData.remove("reaction"); docData.remove("starredBy")
                 docData.remove("deletedFor"); docData.remove("seenBy")
                 docData.remove("ts")
-                ref.set(docData, SetOptions.merge()).await()
+                batch.set(ref, docData, SetOptions.merge())
             } else {
-                ref.set(docData).await()
+                batch.set(ref, docData)
             }
+            batch.update(chatRef(id), chatTouchUpdates(id, liftHide = true))
+            batch.commit().await()
             val chunks = MediaStore.upload(db, id, local.id, ctBytes)
             ref.update("mediaChunks", chunks).await()
             AppState.setMessageStatus(id, local.id, SendStatus.SENT)
@@ -3927,9 +4034,9 @@ object FirebaseEngine : ChatRepo {
             // copy (like video) — deleting it left localPath dangling,
             // so own-note Save failed and play re-downloaded. The lock
             // purge cleans cache copies on re-lock.
-            liftHideOnSend(id)
-            touchChat(id)
+            // (ROUND 98: lift-hide + touch already rode the doc batch.)
         } catch (e: Exception) {
+            forgetChatDoc(id) // ROUND 98: retry/drain re-ensures the chat doc
             Log.e("TikuSend", "$kind send failed in chat $id (msg ${local.id})", e)
             AppState.setMessageStatus(id, local.id, SendStatus.FAILED)
             AppState.toast("Couldn't send — ${sendFailureReason(e)}")
@@ -3964,33 +4071,41 @@ object FirebaseEngine : ChatRepo {
                     // send's id into the ceremony session.
                     deliverNikahCard(id, th.person.uid, m, onLanded = {})
                 } else {
-                    deliverText(id, th.person.uid, m)
+                    deliverText(id, th.person.uid, m, redelivery = true)
                 }
                 MsgKind.IMAGE -> {
                     val bmp = m.photo
                     if (bmp == null) {
                         AppState.setMessageStatus(id, msgId, SendStatus.FAILED)
                         AppState.toast("Couldn't resend — the photo is gone from this device")
-                    } else deliverMedia(id, th.person.uid, m, MediaStore.compressPhoto(bmp))
+                    } else deliverMedia(
+                        id, th.person.uid, m,
+                        withContext(Dispatchers.Default) { MediaStore.compressPhoto(bmp) },
+                        redelivery = true,
+                    )
                 }
                 MsgKind.VOICE -> {
                     val f = m.localPath?.let { File(it) }
-                    val bytes = f?.takeIf { it.exists() }?.let { runCatching { it.readBytes() }.getOrNull() }
+                    val bytes = withContext(Dispatchers.IO) {
+                        f?.takeIf { it.exists() }?.let { runCatching { it.readBytes() }.getOrNull() }
+                    }
                     if (bytes == null) {
                         AppState.setMessageStatus(id, msgId, SendStatus.FAILED)
                         AppState.toast("Couldn't resend — the recording is gone from this device")
-                    } else deliverMedia(id, th.person.uid, m, bytes)
+                    } else deliverMedia(id, th.person.uid, m, bytes, redelivery = true)
                 }
                 MsgKind.VIDEO, MsgKind.AUDIO, MsgKind.GAME -> {
                     // the cache source file is kept after a failed send
                     // precisely so this retry can re-read it (ROUND 41:
                     // a game's dl_<id>.html copy rides the same path)
                     val f = m.localPath?.let { File(it) }
-                    val bytes = f?.takeIf { it.exists() }?.let { runCatching { it.readBytes() }.getOrNull() }
+                    val bytes = withContext(Dispatchers.IO) {
+                        f?.takeIf { it.exists() }?.let { runCatching { it.readBytes() }.getOrNull() }
+                    }
                     if (bytes == null) {
                         AppState.setMessageStatus(id, msgId, SendStatus.FAILED)
                         AppState.toast("Couldn't resend — the file is gone from this device")
-                    } else deliverMedia(id, th.person.uid, m, bytes)
+                    } else deliverMedia(id, th.person.uid, m, bytes, redelivery = true)
                 }
                 // call events are system-written, never optimistic/FAILED
                 MsgKind.CALL -> AppState.setMessageStatus(id, msgId, SendStatus.SENT)
@@ -4180,10 +4295,12 @@ object FirebaseEngine : ChatRepo {
                     AppState.setMessageStatus(e.chatId, e.msgId, SendStatus.SENDING)
                 }
                 when (e.kind) {
-                    "text" -> scope.launch { deliverText(e.chatId, th.person.uid, local) }
+                    "text" -> scope.launch { deliverText(e.chatId, th.person.uid, local, redelivery = true) }
                     else -> {
-                        val bytes = e.localPath?.let {
-                            runCatching { File(it).readBytes() }.getOrNull()
+                        val bytes = withContext(Dispatchers.IO) {
+                            e.localPath?.let {
+                                runCatching { File(it).readBytes() }.getOrNull()
+                            }
                         }
                         if (bytes == null) {
                             // ROUND 79 (WS-1): the payload file is
@@ -4196,7 +4313,7 @@ object FirebaseEngine : ChatRepo {
                             AppState.setMessageStatus(e.chatId, e.msgId, SendStatus.FAILED)
                             outboxInFlight -= e.msgId
                         } else {
-                            scope.launch { deliverMedia(e.chatId, th.person.uid, local, bytes) }
+                            scope.launch { deliverMedia(e.chatId, th.person.uid, local, bytes, redelivery = true) }
                         }
                     }
                 }
@@ -4224,36 +4341,69 @@ object FirebaseEngine : ChatRepo {
             .onFailure { Log.w("TikuSend", "network callback registration failed", it) }
     }
 
-    /** ROUND 53 (item 1) — SENDING LIFTS MY HIDE. The owner deletes a
-     *  chat from the list (the hiddenFor[me] stamp), later searches the
-     *  person and messages them: the chat must return to the Messages
-     *  list and stay there. Both send funnels ([deliverText] /
-     *  [deliverMedia] — retries ride them too) call this once the
-     *  message doc has landed: the local cache and the thread flip at
-     *  once, and the stamp is deleted on the doc itself, so every
-     *  later derivation agrees — on every device, across restarts.
-     *  A failed delete is non-fatal: [deriveHidden]'s
-     *  direction-agnostic rule (any message newer than the stamp, mine
-     *  included) keeps the chat visible wherever the message shows.
-     *  [recordCallEvent] deliberately does NOT call this — a call
-     *  event is system-written by both clients, not a message I sent,
-     *  so a missed call alone never resurrects a deleted chat. */
-    private suspend fun liftHideOnSend(id: String) {
-        if ((hiddenForCache[id] ?: 0L) <= 0L) return
-        hiddenForCache[id] = 0L
-        AppState.threads.value = AppState.threads.value.map {
-            if (it.id == id) it.copy(hiddenForMe = false) else it
+    /** ROUND 98 — the chat-doc side effects of a landed send, folded
+     *  INTO the message write itself. Before this round a text send
+     *  cost THREE sequential server round trips after staging: the
+     *  R95 already-delivered GET, the message set, and then
+     *  touchChat's updatedAt update + an unconditional typing-clear
+     *  delete (plus a hiddenFor delete when lifting a hide) — each
+     *  awaited in turn, and the trailing writes sat in Firestore's
+     *  FIFO mutation queue ahead of the NEXT message. On a mobile
+     *  network every one of those round trips is felt, 5G or not:
+     *  that queue of sequential awaits was the "message slowly
+     *  jaata hai" the owner reported.
+     *
+     *  Now the message doc and the chat-doc touch (updatedAt +
+     *  typing-clear when a stamp is outstanding + hiddenFor delete
+     *  when lifting my hide — ROUND 53: sending lifts my hide, the
+     *  local cache and thread flip at once) commit as ONE
+     *  WriteBatch: one round trip, atomic. [recordCallEvent] passes
+     *  liftHide=false — a call event is system-written by both
+     *  clients, not a message I sent, so a missed call alone never
+     *  resurrects a deleted chat (the old liftHideOnSend contract).
+     *
+     *  The typing stamp is consumed SYNCHRONOUSLY here, before the
+     *  commit suspends, so the composer's own setTyping(false) —
+     *  launched right after staging — sees an empty ledger and
+     *  queues no second write behind the message. A stamp whose
+     *  clear rides a FAILED batch simply ages out: peers render
+     *  typing only while the stamp is younger than 5 s.
+     *
+     *  Atomicity trade, stated plainly: if the chat doc vanished
+     *  server-side after ensureChatDoc succeeded, the batch fails
+     *  whole (message included) where the old code landed the
+     *  message and swallowed the touch failure. The send funnels
+     *  evict the cached ensure on failure ([forgetChatDoc]), so
+     *  the outbox retry/drain re-creates the chat doc and the
+     *  batch lands — self-healing, never a silent loss. */
+    private fun chatTouchUpdates(id: String, liftHide: Boolean): Map<String, Any> {
+        val plan = chatTouchPlan(
+            typingOutstanding = typingStamps.remove(id) != null,
+            hiddenForMs = hiddenForCache[id] ?: 0L,
+            liftHide = liftHide,
+        )
+        val updates = mutableMapOf<String, Any>(
+            "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        if (plan.clearTyping) updates["typing.$uid"] = FieldValue.delete()
+        if (plan.liftHide) {
+            hiddenForCache[id] = 0L
+            AppState.threads.value = AppState.threads.value.map {
+                if (it.id == id) it.copy(hiddenForMe = false) else it
+            }
+            updates["hiddenFor.$uid"] = FieldValue.delete()
         }
-        runCatching {
-            db.collection(Schema.Chats.COLL).document(id)
-                .update("hiddenFor.$uid", FieldValue.delete()).await()
-        }.onFailure { Log.e("TikuChat", "liftHideOnSend failed for $id", it) }
+        return updates
     }
 
-    private suspend fun touchChat(id: String) {
-        runCatching { db.collection(Schema.Chats.COLL).document(id)
-            .update("updatedAt", FieldValue.serverTimestamp()).await() }
-        setTypingRaw(id, false)
+    private fun chatRef(id: String) =
+        db.collection(Schema.Chats.COLL).document(id)
+
+    /** ROUND 98: drop the cached ensureChatDoc job so the next
+     *  delivery attempt re-creates the chat doc (see
+     *  [chatTouchUpdates]' atomicity note). */
+    private fun forgetChatDoc(id: String) {
+        synchronized(chatDocJobs) { chatDocJobs.remove(id) }
     }
 
     private fun msgRef(id: String, msgId: String) =
@@ -4334,15 +4484,19 @@ object FirebaseEngine : ChatRepo {
                 put("dur", durationSec); put("video", video)
             }.toString()
             val (iv, ct) = Crypto.encryptText(key, payload)
-            msgRef(chatId, "call_$callId").set(mapOf(
+            // ROUND 98: event + chat touch in one batch; liftHide
+            // stays FALSE (a missed call never resurrects a chat).
+            val batch = db.batch()
+            batch.set(msgRef(chatId, "call_$callId"), mapOf(
                 "senderId" to uid, "kind" to "call", "ct" to ct, "iv" to iv,
                 "ts" to FieldValue.serverTimestamp(),
                 "rqCt" to "", "rqIv" to "",
                 "reaction" to emptyMap<String, String>(), "starredBy" to emptyList<String>(),
                 "deletedFor" to emptyList<String>(), "seenBy" to listOf(uid),
                 "durationMs" to 0, "amps" to emptyList<Int>(), "mediaChunks" to 0,
-            )).await()
-            touchChat(chatId)
+            ))
+            batch.update(chatRef(chatId), chatTouchUpdates(chatId, liftHide = false))
+            batch.commit().await()
             Log.d("TikuCall", "call event recorded chat=$chatId call=$callId outcome=$outcome dur=${durationSec}s")
         }.onFailure { Log.e("TikuCall", "call event write failed for chat $chatId call $callId", it) }
     }

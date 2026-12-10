@@ -5,7 +5,9 @@ import android.graphics.BitmapFactory
 import android.util.Base64
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 
 /**
@@ -33,23 +35,36 @@ object MediaStore {
      *  instead of a permanent can't-open failure. */
     class ChunkMissingException(message: String) : IllegalStateException(message)
 
-    /** Upload an already-encrypted blob, chunked. Returns the chunk count. */
-    suspend fun upload(db: FirebaseFirestore, chatId: String, msgId: String, ciphertext: ByteArray): Int {
-        val chunksRef = db.collection(Schema.Chats.COLL).document(chatId)
-            .collection(Schema.Chats.MESSAGES).document(msgId)
-            .collection("chunks")
-        val count = (ciphertext.size + CHUNK_BYTES - 1) / CHUNK_BYTES
-        var batch = db.batch()
-        var inBatch = 0
-        for (i in 0 until count) {
-            val from = i * CHUNK_BYTES
-            val slice = ciphertext.copyOfRange(from, minOf(from + CHUNK_BYTES, ciphertext.size))
-            batch.set(chunksRef.document(i.toString()), mapOf("d" to Base64.encodeToString(slice, Base64.NO_WRAP)))
-            if (++inBatch >= 400) { batch.commit().await(); batch = db.batch(); inBatch = 0 }
+    /** Chunk count for a ciphertext of [size] bytes (pure; R98 test). */
+    fun chunkCount(size: Int): Int = (size + CHUNK_BYTES - 1) / CHUNK_BYTES
+
+    /** Upload an already-encrypted blob, chunked. Returns the chunk count.
+     *  ROUND 98: the slice+Base64 loop runs on Dispatchers.Default —
+     *  the engine scope is Main, and encoding up to 64 MB of chunks
+     *  there froze the UI (and every other send's staging) for the
+     *  whole encode. The wire format is untouched: same 700 KB
+     *  slices, same `d` Base64 field, same single batch commit for
+     *  every size the caps allow (94 chunks max at the 64 MB cap,
+     *  far under the 400-write batch limit) — parallel commits
+     *  cannot beat one pipelined batch and would only add quota
+     *  churn, so the batch stays. */
+    suspend fun upload(db: FirebaseFirestore, chatId: String, msgId: String, ciphertext: ByteArray): Int =
+        withContext(Dispatchers.Default) {
+            val chunksRef = db.collection(Schema.Chats.COLL).document(chatId)
+                .collection(Schema.Chats.MESSAGES).document(msgId)
+                .collection("chunks")
+            val count = chunkCount(ciphertext.size)
+            var batch = db.batch()
+            var inBatch = 0
+            for (i in 0 until count) {
+                val from = i * CHUNK_BYTES
+                val slice = ciphertext.copyOfRange(from, minOf(from + CHUNK_BYTES, ciphertext.size))
+                batch.set(chunksRef.document(i.toString()), mapOf("d" to Base64.encodeToString(slice, Base64.NO_WRAP)))
+                if (++inBatch >= 400) { batch.commit().await(); batch = db.batch(); inBatch = 0 }
+            }
+            if (inBatch > 0) batch.commit().await()
+            count
         }
-        if (inBatch > 0) batch.commit().await()
-        return count
-    }
 
     /** Download and concatenate all chunks of a media blob (still encrypted). */
     suspend fun download(db: FirebaseFirestore, chatId: String, msgId: String, chunkCount: Int): ByteArray {
