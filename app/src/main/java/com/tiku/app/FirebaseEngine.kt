@@ -3279,8 +3279,14 @@ object FirebaseEngine : ChatRepo {
 
     private fun sendTextInternal(id: String, text: String, quote: String?, replyToId: String?): String? {
         val th = AppState.thread(id) ?: return null
+        // ROUND 99 belt-and-braces: the composer already blocks
+        // emojis; strip again here so an old draft or share-intent
+        // text can never land one. Empty after stripping = no send,
+        // never an empty bubble.
+        val clean = EmojiBlock.strip(text)
+        if (clean.isBlank()) return null
         val local = TikuMessage(
-            id = newLocalId(), senderUid = uid, kind = MsgKind.TEXT, text = text,
+            id = newLocalId(), senderUid = uid, kind = MsgKind.TEXT, text = clean,
             time = fmtTime(System.currentTimeMillis()), me = true, replyQuote = quote,
             replyToId = replyToId,
             tsMs = System.currentTimeMillis(), status = SendStatus.SENDING,
@@ -3291,7 +3297,7 @@ object FirebaseEngine : ChatRepo {
         OutboxStore.enqueue(
             OutboxStore.PendingSend(
                 msgId = local.id, chatId = id, kind = "text", tsMs = local.tsMs,
-                text = text, replyQuote = quote, replyToId = local.replyToId,
+                text = clean, replyQuote = quote, replyToId = local.replyToId,
             ),
         )
         outboxInFlight += local.id
@@ -4917,7 +4923,9 @@ object FirebaseEngine : ChatRepo {
      *  older build edited that way still decrypt via their ct). */
     override fun editText(id: String, msgId: String, newText: String) {
         val th = AppState.thread(id) ?: return
-        val trimmed = newText.trim()
+        // ROUND 99: an edit is user-composed text — same emoji
+        // block as a fresh send (blank after strip = no edit).
+        val trimmed = EmojiBlock.strip(newText).trim()
         if (trimmed.isEmpty()) return
         val target = th.messages.firstOrNull { it.id == msgId } ?: return
         // Own TEXT messages only — never media, games, AI or tombstones,
@@ -5585,8 +5593,11 @@ object FirebaseEngine : ChatRepo {
      *  ("Note: <text>") with the "__note__" replyToId sentinel. */
     override fun sendNoteReply(id: String, text: String, noteText: String) {
         val th = AppState.thread(id) ?: return
+        // ROUND 99: same emoji block as every user-composed send.
+        val clean = EmojiBlock.strip(text)
+        if (clean.isBlank()) return
         val local = TikuMessage(
-            id = newLocalId(), senderUid = uid, kind = MsgKind.TEXT, text = text,
+            id = newLocalId(), senderUid = uid, kind = MsgKind.TEXT, text = clean,
             time = fmtTime(System.currentTimeMillis()), me = true,
             replyQuote = "Whisper: $noteText", replyToId = "__note__",
             tsMs = System.currentTimeMillis(), status = SendStatus.SENDING,
@@ -5595,7 +5606,7 @@ object FirebaseEngine : ChatRepo {
         OutboxStore.enqueue(
             OutboxStore.PendingSend(
                 msgId = local.id, chatId = id, kind = "text", tsMs = local.tsMs,
-                text = text, replyQuote = local.replyQuote, replyToId = local.replyToId,
+                text = clean, replyQuote = local.replyQuote, replyToId = local.replyToId,
             ),
         )
         outboxInFlight += local.id

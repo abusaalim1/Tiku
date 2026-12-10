@@ -2631,7 +2631,14 @@ fun RdChatInput(
     // (the field's own TextFieldValue is adopted verbatim, caret and
     // IME composition untouched), programmatic fills (a send clearing
     // the field, the slash insert below) set the caret deliberately.
-    var tfv by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
+    // ROUND 99: emojis cannot be written in chat at all (owner
+    // order) — the mirror starts emoji-free even when an old draft
+    // or an edit prefill still carries some (the effect below then
+    // syncs the caller's state to the stripped text).
+    var tfv by remember {
+        val clean = EmojiBlock.strip(value)
+        mutableStateOf(TextFieldValue(clean, TextRange(clean.length)))
+    }
     // ROUND 57 (Fix 4): the field's internal scroll state for the
     // height cap (see the field's modifier below). While the caret
     // sits at the very end of the text, growth scrolls the newest
@@ -2647,7 +2654,14 @@ fun RdChatInput(
         // External change (send-clear, prefill): adopt the new text
         // with the caret at its end. Changes that came FROM the field
         // already match tfv.text and are left exactly as they are.
-        if (value != tfv.text) tfv = TextFieldValue(value, TextRange(value.length))
+        // ROUND 99: an external fill (old draft, edit prefill of a
+        // pre-block message, share text) is adopted emoji-free and
+        // the caller's state is synced to the stripped text.
+        if (value != tfv.text) {
+            val clean = EmojiBlock.strip(value)
+            tfv = TextFieldValue(clean, TextRange(clean.length))
+            if (clean != value) onChange(clean)
+        }
     }
     /** ROUND 52: the slash-sheet tap. Replaces ONLY the first token
      *  (the sheet is visible solely for a bare token, but any text
@@ -2945,8 +2959,33 @@ fun RdChatInput(
                         // programmatic fills differ.
                         value = tfv,
                         onValueChange = { nv ->
-                            tfv = nv
-                            if (nv.text != value) onChange(nv.text)
+                            // ROUND 99: emojis are blocked in chat —
+                            // typing or pasting one strips it on the
+                            // spot, caret mapped across the strip, so
+                            // it can never be written. While the IME
+                            // is mid-composition the field's value is
+                            // adopted verbatim (never fight the
+                            // keyboard); the commit that ends the
+                            // composition passes through the strip.
+                            if (nv.composition != null) {
+                                tfv = nv
+                                if (nv.text != value) onChange(nv.text)
+                            } else {
+                                val clean = EmojiBlock.strip(nv.text)
+                                if (clean == nv.text) {
+                                    tfv = nv
+                                    if (nv.text != value) onChange(nv.text)
+                                } else {
+                                    tfv = TextFieldValue(
+                                        clean,
+                                        TextRange(
+                                            EmojiBlock.strippedLengthUpTo(nv.text, nv.selection.start),
+                                            EmojiBlock.strippedLengthUpTo(nv.text, nv.selection.end),
+                                        ),
+                                    )
+                                    if (clean != value) onChange(clean)
+                                }
+                            }
                         },
                         textStyle = TextStyle(color = contentCol, fontSize = 15.sp, fontFamily = emojiFont),
                         cursorBrush = SolidColor(accent),
