@@ -104,96 +104,83 @@ import androidx.compose.ui.unit.sp
  * DATA stays standard unicode everywhere (Firestore/local stores keep the real
  * chars for reactions, selections, avatar markers). Only the DISPLAY changed.
  *
- * ROUND 101 — FULL COVERAGE (owner: "kuch hi emojis me iOS effects dekhne ko
- * milta hai"; message emoji must be iOS style like reactions, ALL of them):
- * the R22/R68 subsets only carried the app catalogue, so any emoji outside it
- * (keyboard-typed skin-tone/ZWJ variants, most flags, 138 base codepoints,
- * ~1,800 sequences) fell back to the device font in messages. Both parts were
- * re-subset from the same original 47 MB font with the font's ENTIRE cmap
- * (1,472 codepoints) and every one of its 4,655 GSUB ligatures present in the
- * part its first codepoint routes to (cross-boundary component codepoints
- * included per part, the R68 trick generalised; verified after the rebuild:
- * union cmap == original cmap, zero ligatures missing from their routed
- * part). To pay for the extra glyphs, every CBDT bitmap was re-encoded as a
- * 256-colour palette PNG (same 160x160 strike, visually indistinguishable),
- * so the pair SHRANK: A 19,514,920 -> 16,432,368 B, B 14,324,572 ->
- * 12,343,336 B. Part B's distinct family name is re-applied. Emoji newer
- * than iOS 17.4 (Emoji 16+, e.g. U+1FAE9) are not in the source font and
- * fall back to the device emoji font — never tofu, never a crash. No
- * rendering-code change was needed: every message surface (bubbles, reply
- * quotes, composer, companion, shared transcript, thread previews, picker,
- * reaction bar/chips) already rendered through this family / [EmojiArt];
- * the font's coverage was the whole bug.
+ * ROUND 101 — FULL COVERAGE, SINGLE FONT (owner: "kuch hi emojis me iOS
+ * effects dekhne ko milta hai"; message emoji must be iOS style like
+ * reactions, ALL of them): the R22/R68 subsets only carried the app
+ * catalogue, so any emoji outside it (keyboard-typed skin-tone/ZWJ variants,
+ * most flags, 138 base codepoints, ~1,800 sequences) fell back to the device
+ * font in messages. A first R101 attempt re-subset both parts to full
+ * coverage, but shot156 proved the two-part split itself breaks mixed text:
+ * Android itemises an emoji RUN into one font, so a run starting in part A
+ * shaped part-B emoji as invisible .notdef (🥹/🫠 gaps), and component
+ * codepoints duplicated across parts hijacked sequences whose ligature lived
+ * in the other part (🧑🏿‍🚀, 🫱🏻‍🫲🏿 decomposed). The fix that removes the
+ * whole class: ONE font file with the original's entire cmap (1,472
+ * codepoints, 4,300 glyphs, all 4,655 GSUB ligatures), made shippable by
+ * re-encoding every CBDT bitmap as a 256-colour palette PNG (same 160x160
+ * strike, visually indistinguishable): 47,175,752 -> 22,753,812 B, smaller
+ * than the old pair combined (33,839,492 B) and small enough to push as one
+ * blob. ios_emoji_b.ttf is deleted; the A/B API below now resolves to the
+ * single file. Emoji newer than iOS 17.4 (Emoji 16+, e.g. U+1FAE9) are not
+ * in the source font and fall back to the device emoji font — never tofu,
+ * never a crash. Every message surface (bubbles, reply quotes, composer,
+ * companion, shared transcript, thread previews, picker, reaction
+ * bar/chips) already rendered through this family / [EmojiArt]; the font's
+ * coverage and split were the whole bug.
  */
 object EmojiArt {
-    /** Asset paths of the bundled iOS emoji font (two chained parts —
-     *  see the header note). Part A covers codepoints < U+1F500. */
+    /** Asset path of the bundled iOS emoji font — ONE full-coverage file
+     *  since Round 101 (see the header note). The B constants/accessors
+     *  below are kept for source compatibility and resolve to it. */
     const val FONT_ASSET_PATH = "fonts/ios_emoji_a.ttf"
-    const val FONT_ASSET_PATH_B = "fonts/ios_emoji_b.ttf"
-    val FONT_ASSET_PATHS = listOf(FONT_ASSET_PATH, FONT_ASSET_PATH_B)
+    const val FONT_ASSET_PATH_B = FONT_ASSET_PATH
+    val FONT_ASSET_PATHS = listOf(FONT_ASSET_PATH)
 
-    /** The split point between the two font parts: codepoints below this
-     *  live in part A, the rest in part B. */
+    /** Legacy split point (pre-R101 two-part font); unused for routing. */
     const val PART_B_START = 0x1F500
 
-    /** Which part serves [char]: 0 = A, 1 = B, decided by the FIRST
-     *  codepoint (regional-indicator flags start at U+1F1E6 → A; keycaps
-     *  start at ASCII/#/\* → A; ❤️ U+2764 → A; ZWJ sequences follow their
-     *  first codepoint, whose part holds the ligature). */
-    fun partFor(char: String): Int {
-        if (char.isEmpty()) return 0
-        return if (Character.codePointAt(char, 0) < PART_B_START) 0 else 1
-    }
+    /** The single font serves every emoji (Round 101). */
+    fun partFor(char: String): Int = 0
 
-    /** The asset file that serves [char] (see [partFor]). */
-    fun pathFor(char: String): String =
-        if (partFor(char) == 0) FONT_ASSET_PATH else FONT_ASSET_PATH_B
+    /** The asset file that serves [char] — always the single font. */
+    fun pathFor(char: String): String = FONT_ASSET_PATH
 
     private val loadLock = Any()
 
     @Volatile
-    private var cachedA: Typeface? = null
+    private var cached: Typeface? = null
 
-    @Volatile
-    private var cachedB: Typeface? = null
-
-    private fun load(context: Context, path: String): Typeface {
-        val hit = if (path == FONT_ASSET_PATH) cachedA else cachedB
-        hit?.let { return it }
+    private fun load(context: Context): Typeface {
+        cached?.let { return it }
         return synchronized(loadLock) {
-            val again = if (path == FONT_ASSET_PATH) cachedA else cachedB
-            again ?: Typeface.createFromAsset(context.applicationContext.assets, path).also {
-                if (path == FONT_ASSET_PATH) cachedA = it else cachedB = it
-            }
+            cached ?: Typeface.createFromAsset(
+                context.applicationContext.assets, FONT_ASSET_PATH,
+            ).also { cached = it }
         }
     }
 
-    /** Part A's [Typeface], loaded once from assets and cached. */
-    fun typefaceA(context: Context): Typeface = load(context, FONT_ASSET_PATH)
+    /** The emoji [Typeface], loaded once from assets and cached. */
+    fun typefaceA(context: Context): Typeface = load(context)
 
-    /** Part B's [Typeface], loaded once from assets and cached. */
-    fun typefaceB(context: Context): Typeface = load(context, FONT_ASSET_PATH_B)
+    /** Legacy accessor: same single typeface (Round 101). */
+    fun typefaceB(context: Context): Typeface = load(context)
 
-    /** The [Typeface] that serves [char] (see [partFor]). */
-    fun typefaceFor(context: Context, char: String): Typeface =
-        if (partFor(char) == 0) typefaceA(context) else typefaceB(context)
+    /** The [Typeface] that serves [char] — the single font. */
+    fun typefaceFor(context: Context, char: String): Typeface = load(context)
 
     /** Legacy accessor kept for existing callers: part A's typeface.
      *  Prefer [typefaceFor] / the [EmojiArt] composable, which route. */
     fun typeface(context: Context): Typeface = typefaceA(context)
 
     /**
-     * ROUND 23: warm BOTH typefaces off the main thread at app start so no
+     * ROUND 23: warm the typeface off the main thread at app start so no
      * surface — least of all the transient reaction-bar popup — can paint
-     * with the device fallback while a 13–19 MB CBDT font is still parsing.
+     * with the device fallback while the CBDT font is still parsing.
      * Fire-and-forget: failures are silent (surfaces load on demand anyway).
      */
     fun preload(context: Context) {
         val app = context.applicationContext
-        Thread {
-            runCatching { typefaceA(app) }
-            runCatching { typefaceB(app) }
-        }.start()
+        Thread { runCatching { typefaceA(app) } }.start()
     }
 
     /**
@@ -220,11 +207,9 @@ object EmojiArt {
  * must look iOS: glyphs present in the font (all emoji) draw from it, and any
  * other characters fall back to the platform fonts as usual.
  *
- * This is the MIXED-TEXT family (bubbles, composer): both parts chained.
- * Since Round 23 the parts carry distinct internal family names, so the
- * platform's per-glyph fallback across the chain actually reaches part B.
- * For a SINGLE emoji, prefer the [EmojiArt] composable, which routes to
- * exactly one file deterministically and never involves fallback.
+ * This is the MIXED-TEXT family (bubbles, composer): the single
+ * full-coverage font (Round 101), so an emoji run never splits across
+ * fonts. For a SINGLE emoji, prefer the [EmojiArt] composable.
  */
 @Composable
 fun rememberEmojiFontFamily(): FontFamily {
@@ -290,10 +275,9 @@ fun rememberTightEmojiFontFamily(): FontFamily {
  * old image cell). Used by the picker cells, reaction bar/chips, heart burst
  * and avatar markers (via EmojiGlyph / direct call sites).
  *
- * ROUND 23: the font is chosen DETERMINISTICALLY by the emoji itself
- * ([EmojiArt.pathFor]) — a single-font family holding exactly the part that
- * serves this emoji, so no cross-font fallback can substitute the device
- * emoji for any part of the string.
+ * The family holds exactly the one full-coverage emoji font (Round 101),
+ * so no cross-font fallback can substitute the device emoji for any part
+ * of the string.
  */
 @Composable
 fun EmojiArt(
