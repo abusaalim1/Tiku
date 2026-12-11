@@ -238,19 +238,20 @@ class ScreenshotsTest {
     }
 
     @Test fun shot05_hiddenEntryStory() {
-        // ROUND 102 (supersedes the Round 22 note): the shelf now holds
-        // TWENTY stories — the original ten plus ten Bengali stories
-        // appended below them (owner order 2026-12-11). The hidden
+        // ROUND 103 (supersedes the Round 102 note): the owner meant
+        // Bengali Korean-drama VIDEOS, not text stories — the ten
+        // Round 102 text stories were removed and the shelf is back
+        // to the original TEN stories. The hidden
         // entry story ("First romance of them", id story-2023-05) sits
         // at index 8 with ordinary stories underneath it, so the shelf
         // does not end on the door. Facade.kt keys the card's double-tap
         // gate on the story's ID (SECRET_STORY_ID), never its position,
         // so appending stories cannot move or break the door.
-        // Data-level guards: exactly twenty stories, the entry at
+        // Data-level guards: exactly ten stories, the entry at
         // index 8 by id and title, ordinary stories below it.
         org.junit.Assert.assertEquals(
-            "the stories shelf must hold exactly twenty stories",
-            20, DramaContent.stories.size,
+            "the stories shelf must hold exactly ten stories",
+            10, DramaContent.stories.size,
         )
         org.junit.Assert.assertEquals(
             "the hidden entry story must keep its id and place",
@@ -329,7 +330,7 @@ class ScreenshotsTest {
         // poster + play placeholder with NO WebView; the shipped harness
         // exercises the pane-owned WebView under Robolectric's shadow
         // WebView instead — either way it composes headless and offline.
-        frame { FacadeHome(playerDramaId = DramaContent.hero?.id ?: "StNS0mPjrOg") }
+        frame { FacadeHome(playerDramaId = DramaContent.hero?.id ?: "ow5WZ2uIo8w") }
         composeRule.waitForIdle()
         shot("06-player-placeholder.png")
     }
@@ -6525,64 +6526,69 @@ class ScreenshotsTest {
         shot("156-all-emoji-ios-style.png")
     }
 
-    @Test fun shot157_bengaliStoriesShelfR102() {
-        // ROUND 102 proof: ten Bengali stories appended to the facade
-        // shelf (owner order 2026-12-11 — Bengali only, no Hindi).
-        // Data guards first: all ten ids present, every title/tag/body
-        // in Bengali script, bodies substantial (no dead entries).
-        val bengaliIds = listOf(
-            "nodir-dhare", "mayer-pitha", "botgacher-chhaya", "bristir-cha",
-            "chhoto-nouka", "harano-chithi", "dhankheter-gaan",
-            "dadur-lanthan", "shiuli-sokal", "melar-math",
-        )
-        val bengali = DramaContent.stories.filter { it.id in bengaliIds }
+    @Test fun shot159_bengaliVideosHomeR103() {
+        // ROUND 103 proof: 20+ Bengali Korean-drama VIDEOS on the home
+        // screen (owner clarification 2026-12-11 — videos that play,
+        // Bengali only, no Hindi), through the existing facade
+        // mechanism (YouTube ids in dramas.json, facade WebView
+        // player). Data guards: Bengali hero + 21 Bengali row items,
+        // all distinct ids, Bengali titles, zero Hindi anywhere.
+        val hero = DramaContent.hero
+        org.junit.Assert.assertTrue("hero must exist", hero != null)
+        org.junit.Assert.assertEquals("সুন্দরীতমা", hero!!.title)
+        org.junit.Assert.assertEquals("বাংলা ডাবিং", hero.lang)
+        val bengali = DramaContent.rows.flatMap { it.items }.filter { it.lang == "বাংলা" }
         org.junit.Assert.assertEquals(
-            "all ten Bengali stories must be bundled",
-            10, bengali.size,
+            "21 Bengali videos in the rows (22 with the hero)",
+            21, bengali.size,
         )
         org.junit.Assert.assertTrue(
-            "every Bengali story must carry a real Bengali body",
-            bengali.all { st ->
-                st.body.length > 500 &&
-                    st.title.any { it in '\u0980'..'\u09FF' } &&
-                    st.body.count { it in '\u0980'..'\u09FF' } > 300
-            },
+            "every Bengali video title must be Bengali script",
+            bengali.all { d -> d.title.any { it in '\u0980'..'\u09FF' } },
         )
-        frame { FacadeHome(initialTab = FacadeTab.STORIES) }
-        // Scroll into the Bengali block (lazy items: header = 0,
-        // stories = 1..20; lazy 18 = story index 17) so Bengali cards
-        // fill the screen, then let the rise-in animation finish so
-        // the capture shows the shelf, not its alpha-0 first frame.
-        composeRule.onNode(hasScrollAction())
-            .performScrollToIndex(18)
+        org.junit.Assert.assertTrue(
+            "no Hindi videos anywhere in the catalogue",
+            DramaContent.rows.flatMap { it.items }.none { it.lang == "Hindi" },
+        )
+        val ids = listOf(hero.id) + bengali.map { it.id }
+        org.junit.Assert.assertEquals(
+            "all 22 Bengali video ids distinct",
+            22, ids.toSet().size,
+        )
+        org.junit.Assert.assertEquals(
+            "first three rows are the Bengali rows",
+            listOf("বাংলায় কোরিয়ান ড্রামা", "জনপ্রিয় ড্রামা বাংলায়", "আরও কোরিয়ান গল্প বাংলায়"),
+            DramaContent.rows.take(3).map { it.title },
+        )
+        frame { FacadeHome() }
         composeRule.waitForIdle()
         composeRule.mainClock.advanceTimeBy(1500)
         composeRule.waitForIdle()
         org.junit.Assert.assertTrue(
-            "stories shelf must show the Bengali stories",
-            composeRule.onAllNodesWithText("দাদুর লণ্ঠন", substring = true)
+            "home must show the Bengali hero",
+            composeRule.onAllNodesWithText("সুন্দরীতমা", substring = true)
                 .fetchSemanticsNodes().isNotEmpty(),
         )
-        shot("157-bengali-stories-shelf.png")
+        org.junit.Assert.assertTrue(
+            "home must show the Bengali video row",
+            composeRule.onAllNodesWithText("বাংলায় কোরিয়ান ড্রামা", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        shot("159-bengali-videos-home.png")
     }
 
-    @Test fun shot158_bengaliStoryReaderR102() {
-        // ROUND 102 proof: a new Bengali story opens and plays through
-        // the existing StoryReader end-to-end (title + body rendered),
-        // exactly like the original stories.
-        frame { FacadeHome(initialTab = FacadeTab.STORIES, initialStoryId = "nodir-dhare") }
+    @Test fun shot160_bengaliVideoPlayerR103() {
+        // ROUND 103 proof: a Bengali video opens in the facade player
+        // (harness renders the offline poster placeholder / shadow
+        // WebView — real YouTube playback is device-only proof).
+        frame { FacadeHome(playerDramaId = DramaContent.hero?.id ?: "ow5WZ2uIo8w") }
         composeRule.waitForIdle()
         org.junit.Assert.assertTrue(
-            "reader must open on the Bengali story itself",
-            composeRule.onAllNodesWithText("নদীর ধারে শেষ বিকেল", substring = true)
+            "player must open on the Bengali hero video",
+            composeRule.onAllNodesWithText("সুন্দরীতমা", substring = true)
                 .fetchSemanticsNodes().isNotEmpty(),
         )
-        org.junit.Assert.assertTrue(
-            "reader must render the Bengali story body",
-            composeRule.onAllNodesWithText("সোনালি হয়ে উঠত", substring = true)
-                .fetchSemanticsNodes().isNotEmpty(),
-        )
-        shot("158-bengali-story-reader.png")
+        shot("160-bengali-video-player.png")
     }
 
 }

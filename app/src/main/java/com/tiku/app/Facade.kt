@@ -184,7 +184,9 @@ private fun DramaContent.Drama.toShow(g: List<Color>, heroStyle: Boolean = false
     sub = if (heroStyle && genre.isNotBlank()) "$sub · $genre" else sub,
     // The hero's chip is the pack's badge ("Hindi Dubbed") — the parsed
     // Drama keeps it as lang ("Hindi"), so the badge is rebuilt here.
-    lang = if (heroStyle && lang.isNotBlank()) "$lang Dubbed" else lang,
+    // ROUND 103: a badge already carrying its own dub word (Bengali
+    // "বাংলা ডাবিং") is shown as-is, never "বাংলা ডাবিং Dubbed".
+    lang = if (heroStyle && lang.isNotBlank() && !lang.endsWith("ডাবিং")) "$lang Dubbed" else lang,
     g = g,
     img = DramaContent.thumbUrl(id),
 )
