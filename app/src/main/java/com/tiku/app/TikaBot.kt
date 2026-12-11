@@ -1166,15 +1166,13 @@ fun TikaBotScreen() {
         // never regenerates or alters Tika's reply.
         val editIdx = editingIdx
         if (editIdx != null) {
-            val edited = EmojiBlock.strip(input).trim() // ROUND 99
+            val edited = input.trim()
             if (edited.isNotEmpty()) TikaBotStore.editMessageText(editIdx, edited)
             editingIdx = null
             input = ""
             return
         }
-        // ROUND 99: same emoji block as the 1:1 chat (the shared
-        // composer strips while typing; this is the send belt).
-        val text = EmojiBlock.strip(input).trim()
+        val text = input.trim()
         if (text.isEmpty() || AiJobs.companionBusy) return
         input = ""
         val quote = replyTarget?.let { if (it.img != null) "📷 Photo" else it.text }
@@ -1350,7 +1348,7 @@ fun TikaBotScreen() {
      *  q82); the same bytes are the local copy the bubble renders. */
     fun sendImage(uri: android.net.Uri) {
         if (AiJobs.companionBusy) return
-        val caption = EmojiBlock.strip(input).trim() // ROUND 99
+        val caption = input.trim()
         input = ""
         val quote = replyTarget?.let { if (it.img != null) "📷 Photo" else it.text }
         replyTarget = null

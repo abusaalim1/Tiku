@@ -6417,54 +6417,17 @@ class ScreenshotsTest {
         )
     }
 
-    @Test fun emojiBlockContractR99() {
-        // ROUND 99 (owner order): emojis cannot be written in chat
-        // messages at all. The stripper must take the whole emoji
-        // space and leave ordinary text/symbols untouched.
-        fun eq(expected: String, input: String) =
-            org.junit.Assert.assertEquals(expected, EmojiBlock.strip(input))
-        // Plain pictographs / emoticons, mixed with text.
-        eq("hello  world", "hello \uD83D\uDE2D\uD83E\uDD79\uD83D\uDE05 world")
-        eq("kal milte hai  ok !", "kal milte hai \uD83D\uDE0A\uD83D\uDC4D\uD83C\uDFFD ok \uD83C\uDDEE\uD83C\uDDF3!")
-        // ZWJ sequence (family), skin tone, flags (regional pair +
-        // subdivision tag sequence), keycaps go whole.
-        eq("", "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66")
-        eq("", "\uD83D\uDC4D\uD83C\uDFFD")
-        eq("", "\uD83C\uDDEE\uD83C\uDDF3")
-        eq("", "\uD83C\uDFF4\uDB40\uDC67\uDB40\uDC62\uDB40\uDC65\uDB40\uDC6E\uDB40\uDC67\uDB40\uDC7F")
-        eq("", "1\uFE0F\u20E3#\uFE0F\u20E3*\uFE0F\u20E3")
-        // Dingbats / misc symbols / hearts.
-        eq("", "\u2702\u2708\u2714\u274C\u2B50\u2764\uFE0F")
-        // Emoji-presentable singles lose only the selector.
-        eq("\u00A9", "\u00A9\uFE0F")
-        eq("\u2122", "\u2122\uFE0F")
-        // Non-emoji survival: bare digits/#/*, currency, math,
-        // basic arrows, quotes, dashes, bullets, degree.
-        eq("call 123 #tag *star*", "call 123 #tag *star*")
-        val symbols = "\u20B9500 \u2192 50% off\u2026 \u2018ok\u2019 \u2014 25\u00B0C \u00B12 \u00D73 \u00F74 \u2190 \u2191 \u2193 \u2022 \u00A9 \u00AE \u2122"
-        eq(symbols, symbols)
-        // Indic conjunct ZWJ is not an emoji joiner — it stays.
-        eq("\u0995\u09CD\u200D\u09B7", "\u0995\u09CD\u200D\u09B7")
-        eq("\u0915\u094D\u200D\u0937", "\u0915\u094D\u200D\u0937")
-        // Plain text is returned untouched; caret mapping counts
-        // only surviving chars before the caret.
-        eq("plain text 123", "plain text 123")
-        org.junit.Assert.assertEquals(
-            3, EmojiBlock.strippedLengthUpTo("ab\uD83D\uDE2Dc", 5),
-        )
-    }
-
-    @Test fun shot155_emojiBlockedInComposer() {
-        // ROUND 99 proof: the REAL composer (shared by 1:1 chat and
-        // the Tika companion) cannot hold emojis — an old-draft
-        // prefill renders emoji-free with the text intact, and
-        // typing/pasting more emoji strips them on the spot.
+    @Test fun shot155_emojiSupportedInComposer() {
+        // ROUND 100 proof: the owner reversed the Round 99 emoji
+        // block — the REAL composer (shared by 1:1 chat and the
+        // Tika companion) holds emojis again: a prefill renders
+        // them intact and typing/pasting more keeps them.
         frame {
             Box(Modifier.fillMaxSize().background(Color.Black)) {
                 Box(Modifier.align(Alignment.BottomCenter)) {
                     val state = androidx.compose.runtime.remember {
                         androidx.compose.runtime.mutableStateOf(
-                            "R99 hello \uD83D\uDE2D\uD83E\uDD79 world \uD83D\uDC4D\uD83C\uDFFD",
+                            "R100 hello \uD83D\uDE2D\uD83E\uDD79 world \uD83D\uDC4D\uD83C\uDFFD",
                         )
                     }
                     RdChatInput(
@@ -6480,35 +6443,24 @@ class ScreenshotsTest {
         }
         composeRule.waitForIdle()
         org.junit.Assert.assertTrue(
-            "prefill text must survive emoji-free",
-            composeRule.onAllNodesWithText("R99 hello  world", substring = true)
-                .fetchSemanticsNodes().isNotEmpty(),
-        )
-        org.junit.Assert.assertTrue(
-            "no emoji may render in the composer",
+            "prefill emojis must render intact",
             composeRule.onAllNodesWithText("\uD83D\uDE2D", substring = true)
-                .fetchSemanticsNodes().isEmpty(),
-        )
-        // Paste-style input of mixed text + emoji.
-        composeRule.onAllNodesWithText("R99 hello", substring = true)[0]
-            .performTextInput(" \uD83D\uDE05\uD83C\uDDEE\uD83C\uDDF3 ok")
-        composeRule.waitForIdle()
-        // Spaces around the stripped emoji remain (only the emoji
-        // goes), so assert on the surviving words, not an exact
-        // space count.
-        org.junit.Assert.assertTrue(
-            "typed text survives, typed emoji stripped",
-            composeRule.onAllNodesWithText("ok", substring = true)
                 .fetchSemanticsNodes().isNotEmpty() &&
-                composeRule.onAllNodesWithText("R99 hello", substring = true)
+                composeRule.onAllNodesWithText("R100 hello", substring = true)
                     .fetchSemanticsNodes().isNotEmpty(),
         )
+        // Paste-style input of mixed text + emoji.
+        composeRule.onAllNodesWithText("R100 hello", substring = true)[0]
+            .performTextInput(" \uD83D\uDE05\uD83C\uDDEE\uD83C\uDDF3 ok")
+        composeRule.waitForIdle()
         org.junit.Assert.assertTrue(
-            "typed emoji must not render",
+            "typed emoji must stay in the composer",
             composeRule.onAllNodesWithText("\uD83D\uDE05", substring = true)
-                .fetchSemanticsNodes().isEmpty(),
+                .fetchSemanticsNodes().isNotEmpty() &&
+                composeRule.onAllNodesWithText("ok", substring = true)
+                    .fetchSemanticsNodes().isNotEmpty(),
         )
-        shot("155-emoji-blocked-composer.png")
+        shot("155-emoji-supported-composer.png")
     }
 
 }
