@@ -238,45 +238,49 @@ class ScreenshotsTest {
     }
 
     @Test fun shot05_hiddenEntryStory() {
-        // ROUND 22 (supersedes the Round 14 note): the shelf is back to
-        // TEN stories and the hidden entry is NO LONGER the last one —
-        // the "2023,05" story sits SECOND FROM THE BOTTOM (story index
-        // size-2), with one ordinary story below it, so the shelf does
-        // not end on the door. Facade.kt keys the card's double-tap gate
-        // on the story's ID (SECRET_STORY_ID), never its position.
-        // Data-level guards: exactly ten stories, the entry at size-2,
-        // and an ordinary story underneath it.
+        // ROUND 102 (supersedes the Round 22 note): the shelf now holds
+        // TWENTY stories — the original ten plus ten Bengali stories
+        // appended below them (owner order 2026-12-11). The hidden
+        // entry story ("First romance of them", id story-2023-05) sits
+        // at index 8 with ordinary stories underneath it, so the shelf
+        // does not end on the door. Facade.kt keys the card's double-tap
+        // gate on the story's ID (SECRET_STORY_ID), never its position,
+        // so appending stories cannot move or break the door.
+        // Data-level guards: exactly twenty stories, the entry at
+        // index 8 by id and title, ordinary stories below it.
         org.junit.Assert.assertEquals(
-            "the stories shelf must hold exactly ten stories",
-            10, DramaContent.stories.size,
+            "the stories shelf must hold exactly twenty stories",
+            20, DramaContent.stories.size,
         )
         org.junit.Assert.assertEquals(
-            "the hidden entry story must sit second from the bottom",
-            "2023,05", DramaContent.stories[DramaContent.stories.size - 2].title,
+            "the hidden entry story must keep its id and place",
+            "story-2023-05", DramaContent.stories[8].id,
         )
         org.junit.Assert.assertEquals(
-            "one ordinary story must sit below the hidden entry",
-            "The Morning You Almost Quit", DramaContent.stories.last().title,
+            "the hidden entry story must keep its title",
+            "First romance of them", DramaContent.stories[8].title,
+        )
+        org.junit.Assert.assertTrue(
+            "ordinary stories must sit below the hidden entry",
+            DramaContent.stories.size - 1 > 8,
         )
         frame { FacadeHome(initialTab = FacadeTab.STORIES) }
         // Scroll the list's OWN semantics node straight to the entry
         // card (lazy items: header = 0, stories = 1..size, so the entry
-        // — story index size-2 — is lazy index size-1). Swiping the ROOT
-        // node did not drive the facade's LazyColumn under Robolectric
-        // in build 51 (the item was never composed, so the text query
-        // below found nothing). The query is substring because a
-        // composed card may merge its texts into one semantics node; the
-        // title is unique on the facade, so the proof is unchanged.
+        // — story index 8 — is lazy index 9). The query is substring
+        // because a composed card may merge its texts into one
+        // semantics node; the title is unique on the facade, so the
+        // proof is unchanged.
         composeRule.onNode(hasScrollAction())
-            .performScrollToIndex(DramaContent.stories.size - 1)
+            .performScrollToIndex(9)
         composeRule.waitForIdle()
         org.junit.Assert.assertTrue(
             "stories list must not contain any Tik wording",
             composeRule.onAllNodesWithText("Tik").fetchSemanticsNodes().isEmpty(),
         )
         org.junit.Assert.assertTrue(
-            "stories list must show the hidden entry story second from the bottom",
-            composeRule.onAllNodesWithText("2023,05", substring = true)
+            "stories list must show the hidden entry story",
+            composeRule.onAllNodesWithText("First romance of them", substring = true)
                 .fetchSemanticsNodes().isNotEmpty(),
         )
         shot("05-hidden-entry-story.png")
@@ -286,7 +290,7 @@ class ScreenshotsTest {
         // shows the opening lines). detectTapGestures fires onTap only
         // once the double-tap window closes, so advance the clock past
         // it before asserting.
-        composeRule.onAllNodesWithText("2023,05", substring = true)[0]
+        composeRule.onAllNodesWithText("First romance of them", substring = true)[0]
             .performTouchInput { click() }
         composeRule.mainClock.advanceTimeBy(1000)
         composeRule.waitForIdle()
@@ -299,13 +303,13 @@ class ScreenshotsTest {
         // shell-internal), scroll to the entry card once more.
         frame { FacadeHome(initialTab = FacadeTab.STORIES) }
         composeRule.onNode(hasScrollAction())
-            .performScrollToIndex(DramaContent.stories.size - 1)
+            .performScrollToIndex(9)
         composeRule.waitForIdle()
         // THE DOOR: a double tap on the SAME card routes to the Tik
         // gate (ROUND 54: the camouflaged episode gate — same screen,
         // new face). App lock is ON in this harness, so the gate is
         // never skipped — SecretEntry lands on Screen.TikGate.
-        composeRule.onAllNodesWithText("2023,05", substring = true)[0]
+        composeRule.onAllNodesWithText("First romance of them", substring = true)[0]
             .performTouchInput { doubleClick() }
         composeRule.waitForIdle()
         org.junit.Assert.assertEquals(
@@ -6515,6 +6519,62 @@ class ScreenshotsTest {
                     .fetchSemanticsNodes().isNotEmpty(),
         )
         shot("156-all-emoji-ios-style.png")
+    }
+
+    @Test fun shot157_bengaliStoriesShelfR102() {
+        // ROUND 102 proof: ten Bengali stories appended to the facade
+        // shelf (owner order 2026-12-11 — Bengali only, no Hindi).
+        // Data guards first: all ten ids present, every title/tag/body
+        // in Bengali script, bodies substantial (no dead entries).
+        val bengaliIds = listOf(
+            "nodir-dhare", "mayer-pitha", "botgacher-chhaya", "bristir-cha",
+            "chhoto-nouka", "harano-chithi", "dhankheter-gaan",
+            "dadur-lanthan", "shiuli-sokal", "melar-math",
+        )
+        val bengali = DramaContent.stories.filter { it.id in bengaliIds }
+        org.junit.Assert.assertEquals(
+            "all ten Bengali stories must be bundled",
+            10, bengali.size,
+        )
+        org.junit.Assert.assertTrue(
+            "every Bengali story must carry a real Bengali body",
+            bengali.all { st ->
+                st.body.length > 500 &&
+                    st.title.any { it in '\u0980'..'\u09FF' } &&
+                    st.body.count { it in '\u0980'..'\u09FF' } > 300
+            },
+        )
+        frame { FacadeHome(initialTab = FacadeTab.STORIES) }
+        // Scroll to the last card (lazy items: header = 0, stories =
+        // 1..20) so the Bengali shelf end is composed and visible.
+        composeRule.onNode(hasScrollAction())
+            .performScrollToIndex(DramaContent.stories.size)
+        composeRule.waitForIdle()
+        org.junit.Assert.assertTrue(
+            "stories shelf must show the Bengali stories",
+            composeRule.onAllNodesWithText("মেলার মাঠে প্রথম দেখা", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        shot("157-bengali-stories-shelf.png")
+    }
+
+    @Test fun shot158_bengaliStoryReaderR102() {
+        // ROUND 102 proof: a new Bengali story opens and plays through
+        // the existing StoryReader end-to-end (title + body rendered),
+        // exactly like the original stories.
+        frame { FacadeHome(initialTab = FacadeTab.STORIES, initialStoryId = "nodir-dhare") }
+        composeRule.waitForIdle()
+        org.junit.Assert.assertTrue(
+            "reader must open on the Bengali story itself",
+            composeRule.onAllNodesWithText("নদীর ধারে শেষ বিকেল", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        org.junit.Assert.assertTrue(
+            "reader must render the Bengali story body",
+            composeRule.onAllNodesWithText("সোনালি হয়ে উঠত", substring = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        shot("158-bengali-story-reader.png")
     }
 
 }
