@@ -274,6 +274,10 @@ class ScreenshotsTest {
         composeRule.onNode(hasScrollAction())
             .performScrollToIndex(9)
         composeRule.waitForIdle()
+        // Let the cards' rise-in animation finish so the capture shows
+        // the shelf, not its alpha-0 first frame.
+        composeRule.mainClock.advanceTimeBy(1500)
+        composeRule.waitForIdle()
         org.junit.Assert.assertTrue(
             "stories list must not contain any Tik wording",
             composeRule.onAllNodesWithText("Tik").fetchSemanticsNodes().isEmpty(),
@@ -6545,14 +6549,18 @@ class ScreenshotsTest {
             },
         )
         frame { FacadeHome(initialTab = FacadeTab.STORIES) }
-        // Scroll to the last card (lazy items: header = 0, stories =
-        // 1..20) so the Bengali shelf end is composed and visible.
+        // Scroll into the Bengali block (lazy items: header = 0,
+        // stories = 1..20; lazy 18 = story index 17) so Bengali cards
+        // fill the screen, then let the rise-in animation finish so
+        // the capture shows the shelf, not its alpha-0 first frame.
         composeRule.onNode(hasScrollAction())
-            .performScrollToIndex(DramaContent.stories.size)
+            .performScrollToIndex(18)
+        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(1500)
         composeRule.waitForIdle()
         org.junit.Assert.assertTrue(
             "stories shelf must show the Bengali stories",
-            composeRule.onAllNodesWithText("মেলার মাঠে প্রথম দেখা", substring = true)
+            composeRule.onAllNodesWithText("দাদুর লণ্ঠন", substring = true)
                 .fetchSemanticsNodes().isNotEmpty(),
         )
         shot("157-bengali-stories-shelf.png")
