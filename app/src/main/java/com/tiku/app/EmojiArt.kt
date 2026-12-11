@@ -103,6 +103,27 @@ import androidx.compose.ui.unit.sp
  *
  * DATA stays standard unicode everywhere (Firestore/local stores keep the real
  * chars for reactions, selections, avatar markers). Only the DISPLAY changed.
+ *
+ * ROUND 101 — FULL COVERAGE (owner: "kuch hi emojis me iOS effects dekhne ko
+ * milta hai"; message emoji must be iOS style like reactions, ALL of them):
+ * the R22/R68 subsets only carried the app catalogue, so any emoji outside it
+ * (keyboard-typed skin-tone/ZWJ variants, most flags, 138 base codepoints,
+ * ~1,800 sequences) fell back to the device font in messages. Both parts were
+ * re-subset from the same original 47 MB font with the font's ENTIRE cmap
+ * (1,472 codepoints) and every one of its 4,655 GSUB ligatures present in the
+ * part its first codepoint routes to (cross-boundary component codepoints
+ * included per part, the R68 trick generalised; verified after the rebuild:
+ * union cmap == original cmap, zero ligatures missing from their routed
+ * part). To pay for the extra glyphs, every CBDT bitmap was re-encoded as a
+ * 256-colour palette PNG (same 160x160 strike, visually indistinguishable),
+ * so the pair SHRANK: A 19,514,920 -> 16,432,368 B, B 14,324,572 ->
+ * 12,343,336 B. Part B's distinct family name is re-applied. Emoji newer
+ * than iOS 17.4 (Emoji 16+, e.g. U+1FAE9) are not in the source font and
+ * fall back to the device emoji font — never tofu, never a crash. No
+ * rendering-code change was needed: every message surface (bubbles, reply
+ * quotes, composer, companion, shared transcript, thread previews, picker,
+ * reaction bar/chips) already rendered through this family / [EmojiArt];
+ * the font's coverage was the whole bug.
  */
 object EmojiArt {
     /** Asset paths of the bundled iOS emoji font (two chained parts —

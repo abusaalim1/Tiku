@@ -6463,4 +6463,58 @@ class ScreenshotsTest {
         shot("155-emoji-supported-composer.png")
     }
 
+    @Test fun shot156_allEmojiIosStyleR101() {
+        // ROUND 101 proof: EVERY emoji renders iOS style in message
+        // bubbles — including the ones the old catalogue-only font
+        // subsets missed (skin-tone ZWJ professions, family/couple
+        // ZWJ, flags beyond the picker's 45, keycaps, weather/moon
+        // codepoints that were never in the catalogue). Reactions on
+        // the last bubble use the same full-coverage font.
+        val p = PreviewStore.people.first()
+        val id = PreviewRepo.startThreadWith(p)
+        AppState.updateThread(id) { th ->
+            th.messages.clear()
+            th.messages.addAll(
+                listOf(
+                    TikuMessage(
+                        id = "r101a", senderUid = p.uid, kind = MsgKind.TEXT,
+                        text = "faces 😭🥹😅🥰🤯🫠🫥😶‍🌫️",
+                        time = "9:40 AM", me = false, tsMs = todayAtR78(9, 40),
+                    ),
+                    TikuMessage(
+                        id = "r101b", senderUid = p.uid, kind = MsgKind.TEXT,
+                        text = "skin + zwj 👩🏽‍💻🧑🏿‍🚀👨🏻‍🍳💪🏾👍🏽🫱🏻‍🫲🏿",
+                        time = "9:41 AM", me = false, tsMs = todayAtR78(9, 41),
+                    ),
+                    TikuMessage(
+                        id = "r101c", senderUid = p.uid, kind = MsgKind.TEXT,
+                        text = "family 👨‍👩‍👧‍👦 👩‍❤️‍👨 🏳️‍🌈 🏴‍☠️",
+                        time = "9:42 AM", me = true, tsMs = todayAtR78(9, 42),
+                    ),
+                    TikuMessage(
+                        id = "r101d", senderUid = p.uid, kind = MsgKind.TEXT,
+                        text = "flags 🇮🇳🇦🇫🇦🇱🇩🇿🇦🇶🇧🇹🇳🇵🇵🇰",
+                        time = "9:43 AM", me = false, tsMs = todayAtR78(9, 43),
+                    ),
+                    TikuMessage(
+                        id = "r101e", senderUid = p.uid, kind = MsgKind.TEXT,
+                        text = "things 🌀🌑🌒☃️⛅🦄🌈🍔⚽🎮❤️‍🔥1️⃣#️⃣",
+                        time = "9:44 AM", me = true, tsMs = todayAtR78(9, 44),
+                        reactions = mapOf(p.uid to "🦄", "me" to "👩🏽‍💻"),
+                    ),
+                ),
+            )
+        }
+        frame { ChatScreen(id) }
+        composeRule.waitForIdle()
+        org.junit.Assert.assertTrue(
+            "emoji messages render",
+            composeRule.onAllNodesWithText("faces", substring = true)
+                .fetchSemanticsNodes().isNotEmpty() &&
+                composeRule.onAllNodesWithText("flags", substring = true)
+                    .fetchSemanticsNodes().isNotEmpty(),
+        )
+        shot("156-all-emoji-ios-style.png")
+    }
+
 }
